@@ -35,14 +35,29 @@ st.subheader("Bitcoin Price Chart")
 
 close_prices = data["Close"]
 
-if isinstance(close_prices, pd.DataFrame):
-    close_prices = close_prices.iloc[:, 0]
 
-close_prices = close_prices.squeeze()
+if not data.empty:
+    price = float(data["Close"].iloc[-1])
 
-st.line_chart(close_prices)
+    st.metric(
+        label="Bitcoin Current Price (USD)",
+        value=f"${price:,.2f}"
+    )
 
-st.subheader("Market Information")
+    st.subheader("Bitcoin Price Chart")
+
+    close_prices = data["Close"]
+
+    if isinstance(close_prices, pd.DataFrame):
+        close_prices = close_prices.iloc[:, 0]
+
+    close_prices = close_prices.squeeze()
+
+    st.line_chart(close_prices)
+
+    st.subheader("Market Information")
     st.write(data.tail(5))
+
 else:
     st.error("Unable to retrieve Bitcoin market data.")
+
