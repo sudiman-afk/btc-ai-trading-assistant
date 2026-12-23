@@ -3,9 +3,9 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V8", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — V8")
-st.caption("Improved Backtesting Engine • Demo only • No live orders")
+st.set_page_config(page_title="BTC AI Trading Assistant V9", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — V9")
+st.caption("V5 trend entry + V8 risk controls • Demo only • No live orders")
 
 @st.cache_data(ttl=300)
 def load_data(period):
@@ -43,8 +43,11 @@ def entry_signal(prev, strategy):
         return trend
     if strategy == "V6 EMA + RSI + MACD + ATR":
         return trend and prev["RSI"] >= 50 and prev["MACDHist"] > 0
-    # V8 is V7's stricter entry filter; risk controls are applied in the engine below.
-    return trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0
+    if strategy == "V8 Smart Risk Controls":
+        return trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0
+    # V9 keeps V5's simpler trend entry to seek more opportunities.
+    # V8-style safety controls and drawdown-adjusted sizing are applied below.
+    return trend and prev["ATR"] > 0
 
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
              daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days):
@@ -58,6 +61,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     loss_streak = 0
     cooldown_until = None
     stopped_for_drawdown = False
+    smart_risk_strategy = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk")
 
     for i in range(1, len(data)):
         date = data.index[i]
@@ -97,7 +101,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                     "Exit reason": exit_reason
                 })
                 loss_streak = 0 if net_pnl > 0 else loss_streak + 1
-                if strategy == "V8 Smart Risk Controls" and loss_streak >= loss_streak_limit:
+                if smart_risk_strategy and loss_streak >= loss_streak_limit:
                     cooldown_until = pd.Timestamp(date) + pd.Timedelta(days=cooldown_days)
                 position = None
 
@@ -106,11 +110,11 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
         drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0
         daily_change_pct = (equity / daily_start_equity - 1) * 100 if daily_start_equity else 0
 
-        if strategy == "V8 Smart Risk Controls" and drawdown_pct <= -drawdown_limit:
+        if smart_risk_strategy and drawdown_pct <= -drawdown_limit:
             stopped_for_drawdown = True
 
         cooldown_active = cooldown_until is not None and pd.Timestamp(date) <= cooldown_until
-        risk_controls_allow = (strategy != "V8 Smart Risk Controls" or
+        risk_controls_allow = (not smart_risk_strategy or
                                (not stopped_for_drawdown and daily_change_pct > -daily_loss_limit and
                                 not cooldown_active))
 
@@ -122,7 +126,14 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
             stop = entry - stop_distance
             target = entry + stop_distance * rr
             equity_for_risk = max(equity, 0)
-            risk_budget = equity_for_risk * risk_pct / 100
+            effective_risk_pct = risk_pct
+            if strategy == "V9 Trend + Smart Risk":
+                # Reduce risk as equity falls from its peak.
+                if drawdown_pct <= -6:
+                    effective_risk_pct *= 0.25
+                elif drawdown_pct <= -3:
+                    effective_risk_pct *= 0.50
+            risk_budget = equity_for_risk * effective_risk_pct / 100
             qty_risk = risk_budget / stop_distance if stop_distance > 0 else 0
             # Cap order size so the buy and entry fee can be funded by cash.
             qty_cash = cash / (entry * (1 + fee_pct/100)) if entry > 0 else 0
@@ -186,7 +197,7 @@ with st.sidebar:
     atr_mult = st.slider("ATR stop multiplier", 1.0, 4.0, 2.0, 0.25)
     rr = st.slider("Take-profit risk/reward", 1.0, 4.0, 2.0, 0.25)
     fee_pct = st.number_input("Trading fee per side (%)", 0.0, 1.0, 0.1, 0.01)
-    st.subheader("V8 risk controls")
+    st.subheader("V8 / V9 risk controls")
     daily_loss_limit = st.slider("Daily loss limit (%)", 0.5, 10.0, 3.0, 0.5)
     drawdown_limit = st.slider("Drawdown shutdown (%)", 5.0, 40.0, 15.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 2, 6, 3)
@@ -210,10 +221,11 @@ if entry_signal(latest, "V8 Smart Risk Controls"):
     latest_signal = "BUY filter met (demo signal)"
 elif latest["EMA20"] < latest["EMA50"] and latest["RSI"] < 48 and latest["MACDHist"] < 0:
     latest_signal = "SELL / AVOID LONG"
-st.subheader("🤖 Current V8 signal")
+st.subheader("🤖 Current V9 signal")
 st.info(f"**{latest_signal}** — uses the latest completed daily candle; does not place orders.")
 
-strategies = ["V5 EMA 20/50 Trend", "V6 EMA + RSI + MACD + ATR", "V8 Smart Risk Controls"]
+strategies = ["V5 EMA 20/50 Trend", "V6 EMA + RSI + MACD + ATR",
+               "V8 Smart Risk Controls", "V9 Trend + Smart Risk"]
 results = {}
 for strategy in strategies:
     results[strategy] = backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct,
@@ -237,7 +249,7 @@ for name, result in results.items():
         curve_series[name] = result["equity"].set_index("Date")["Equity"]
 st.line_chart(pd.DataFrame(curve_series), use_container_width=True)
 
-selected = st.selectbox("Trade history", strategies, index=2)
+selected = st.selectbox("Trade history", strategies, index=3)
 selected_trades = results[selected]["trades"]
 st.subheader(f"{selected} — closed trades")
 if selected_trades.empty:
@@ -245,9 +257,9 @@ if selected_trades.empty:
 else:
     st.dataframe(selected_trades, use_container_width=True)
     st.download_button("Download trade history CSV", selected_trades.to_csv(index=False),
-                       "btc_v8_trade_history.csv", "text/csv")
+                       "btc_v9_trade_history.csv", "text/csv")
 
 st.subheader("BTC price and indicators")
 st.line_chart(data[["Close", "EMA20", "EMA50"]], use_container_width=True)
 st.line_chart(data[["RSI"]], use_container_width=True)
-st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8 controls are simulated. No future profit is guaranteed.")
+st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8 and V9 controls are simulated. V9 reduces risk budget after 3%/6% drawdown thresholds. No future profit is guaranteed.")
