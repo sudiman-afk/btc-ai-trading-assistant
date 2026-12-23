@@ -3,9 +3,9 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V10", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — V10")
-st.caption("V9 strategy + ADX market filter + volatility-aware risk • Demo only • No live orders")
+st.set_page_config(page_title="BTC AI Trading Assistant V11", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — V11")
+st.caption("V9 baseline + configurable ADX/RSI filters • Demo only • No live orders")
 
 @st.cache_data(ttl=300)
 def load_data(period):
@@ -48,7 +48,7 @@ def add_indicators(df):
     x["ADX"] = dx.rolling(14, min_periods=14).mean()
     return x.dropna().copy()
 
-def entry_signal(prev, strategy):
+def entry_signal(prev, strategy, adx_threshold=20, rsi_threshold=50):
     trend = prev["EMA20"] > prev["EMA50"] and prev["Close"] > prev["EMA20"]
     if strategy == "V5 EMA 20/50 Trend":
         return trend
@@ -60,13 +60,18 @@ def entry_signal(prev, strategy):
         # V9 keeps V5's simpler trend entry with smart risk controls.
         return trend and prev["ATR"] > 0
     if strategy == "V10 ADX + Adaptive Risk":
-        # Require a stronger trend and momentum confirmation to avoid chop.
+        # V10 fixed filter defaults.
         return (trend and prev["ADX"] >= 20 and prev["RSI"] >= 50 and
+                prev["MACDHist"] > 0 and prev["ATR"] > 0)
+    if strategy == "V11 ADX + RSI Optimizer":
+        # User-configurable trend-strength and momentum thresholds.
+        return (trend and prev["ADX"] >= adx_threshold and prev["RSI"] >= rsi_threshold and
                 prev["MACDHist"] > 0 and prev["ATR"] > 0)
     return trend and prev["ATR"] > 0
 
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
-             daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days):
+             daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
+             adx_threshold=20, rsi_threshold=50):
     cash = float(initial_cash)
     position = None
     trade_records = []
@@ -78,7 +83,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     cooldown_until = None
     stopped_for_drawdown = False
     smart_risk_strategy = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk",
-                                       "V10 ADX + Adaptive Risk")
+                                       "V10 ADX + Adaptive Risk", "V11 ADX + RSI Optimizer")
 
     for i in range(1, len(data)):
         date = data.index[i]
@@ -136,7 +141,8 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                                 not cooldown_active))
 
         # Signals use yesterday's completed candle; entry occurs at today's open.
-        if position is None and risk_controls_allow and entry_signal(prev, strategy):
+        if position is None and risk_controls_allow and entry_signal(
+                prev, strategy, adx_threshold=adx_threshold, rsi_threshold=rsi_threshold):
             entry = float(bar["Open"])
             atr = float(prev["ATR"])
             stop_distance = max(atr * atr_mult, entry * 0.005)
@@ -150,7 +156,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                     effective_risk_pct *= 0.25
                 elif drawdown_pct <= -3:
                     effective_risk_pct *= 0.50
-            if strategy == "V10 ADX + Adaptive Risk":
+            if strategy in ("V10 ADX + Adaptive Risk", "V11 ADX + RSI Optimizer"):
                 # Scale down exposure when BTC's daily ATR is unusually large.
                 atr_pct = (atr / entry * 100) if entry > 0 else 0
                 if atr_pct >= 5:
@@ -226,6 +232,9 @@ with st.sidebar:
     drawdown_limit = st.slider("Drawdown shutdown (%)", 5.0, 40.0, 15.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 2, 6, 3)
     cooldown_days = st.slider("Cooldown days", 1, 10, 3)
+    st.subheader("V11 signal filters")
+    adx_threshold = st.slider("V11 ADX threshold", 10, 35, 20, 1)
+    rsi_threshold = st.slider("V11 RSI confirmation", 45, 60, 50, 1)
 
 raw = load_data(period)
 if raw.empty:
@@ -241,7 +250,8 @@ cols[2].metric("EMA 20", f"${latest['EMA20']:,.2f}")
 cols[3].metric("EMA 50", f"${latest['EMA50']:,.2f}")
 
 latest_signal = "HOLD"
-if entry_signal(latest, "V10 ADX + Adaptive Risk"):
+if entry_signal(latest, "V11 ADX + RSI Optimizer",
+                adx_threshold=adx_threshold, rsi_threshold=rsi_threshold):
     latest_signal = "BUY filter met (demo signal)"
 elif latest["EMA20"] < latest["EMA50"] and latest["RSI"] < 48 and latest["MACDHist"] < 0:
     latest_signal = "SELL / AVOID LONG"
@@ -250,12 +260,13 @@ st.info(f"**{latest_signal}** — uses the latest completed daily candle; does n
 
 strategies = ["V5 EMA 20/50 Trend", "V6 EMA + RSI + MACD + ATR",
                "V8 Smart Risk Controls", "V9 Trend + Smart Risk",
-               "V10 ADX + Adaptive Risk"]
+               "V10 ADX + Adaptive Risk", "V11 ADX + RSI Optimizer"]
 results = {}
 for strategy in strategies:
     results[strategy] = backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct,
                                  atr_mult, daily_loss_limit, drawdown_limit,
-                                 loss_streak_limit, cooldown_days)
+                                 loss_streak_limit, cooldown_days,
+                                 adx_threshold=adx_threshold, rsi_threshold=rsi_threshold)
 
 st.subheader("Strategy comparison")
 summary = pd.DataFrame([{k: v for k, v in result.items() if k not in ("trades", "equity")}
@@ -274,7 +285,7 @@ for name, result in results.items():
         curve_series[name] = result["equity"].set_index("Date")["Equity"]
 st.line_chart(pd.DataFrame(curve_series), use_container_width=True)
 
-selected = st.selectbox("Trade history", strategies, index=4)
+selected = st.selectbox("Trade history", strategies, index=5)
 selected_trades = results[selected]["trades"]
 st.subheader(f"{selected} — closed trades")
 if selected_trades.empty:
@@ -282,9 +293,9 @@ if selected_trades.empty:
 else:
     st.dataframe(selected_trades, use_container_width=True)
     st.download_button("Download trade history CSV", selected_trades.to_csv(index=False),
-                       "btc_v10_trade_history.csv", "text/csv")
+                       "btc_v11_trade_history.csv", "text/csv")
 
 st.subheader("BTC price and indicators")
 st.line_chart(data[["Close", "EMA20", "EMA50"]], use_container_width=True)
 st.line_chart(data[["RSI"]], use_container_width=True)
-st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8/V9/V10 controls are simulated. V9/V10 reduce risk after 3%/6% drawdown thresholds; V10 also applies an ADX trend filter and scales risk down when ATR volatility is high. No future profit is guaranteed.")
+st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8/V9/V10/V11 controls are simulated. V9 onward reduces risk after 3%/6% drawdown thresholds; V10/V11 apply ATR volatility scaling. V11 uses configurable ADX and RSI thresholds. No future profit is guaranteed.")
