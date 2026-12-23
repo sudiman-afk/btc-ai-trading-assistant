@@ -3,9 +3,9 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V9", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — V9")
-st.caption("V5 trend entry + V8 risk controls • Demo only • No live orders")
+st.set_page_config(page_title="BTC AI Trading Assistant V10", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — V10")
+st.caption("V9 strategy + ADX market filter + volatility-aware risk • Demo only • No live orders")
 
 @st.cache_data(ttl=300)
 def load_data(period):
@@ -35,6 +35,17 @@ def add_indicators(df):
     tr = pd.concat([x["High"]-x["Low"], (x["High"]-prev_close).abs(),
                     (x["Low"]-prev_close).abs()], axis=1).max(axis=1)
     x["ATR"] = tr.rolling(14, min_periods=14).mean()
+
+    # ADX (14): filter out weak/sideways trends.
+    up_move = x["High"].diff()
+    down_move = -x["Low"].diff()
+    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+    atr_adx = tr.rolling(14, min_periods=14).mean()
+    plus_di = 100 * plus_dm.rolling(14, min_periods=14).mean() / atr_adx.replace(0, np.nan)
+    minus_di = 100 * minus_dm.rolling(14, min_periods=14).mean() / atr_adx.replace(0, np.nan)
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    x["ADX"] = dx.rolling(14, min_periods=14).mean()
     return x.dropna().copy()
 
 def entry_signal(prev, strategy):
@@ -45,8 +56,13 @@ def entry_signal(prev, strategy):
         return trend and prev["RSI"] >= 50 and prev["MACDHist"] > 0
     if strategy == "V8 Smart Risk Controls":
         return trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0
-    # V9 keeps V5's simpler trend entry to seek more opportunities.
-    # V8-style safety controls and drawdown-adjusted sizing are applied below.
+    if strategy == "V9 Trend + Smart Risk":
+        # V9 keeps V5's simpler trend entry with smart risk controls.
+        return trend and prev["ATR"] > 0
+    if strategy == "V10 ADX + Adaptive Risk":
+        # Require a stronger trend and momentum confirmation to avoid chop.
+        return (trend and prev["ADX"] >= 20 and prev["RSI"] >= 50 and
+                prev["MACDHist"] > 0 and prev["ATR"] > 0)
     return trend and prev["ATR"] > 0
 
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
@@ -61,7 +77,8 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     loss_streak = 0
     cooldown_until = None
     stopped_for_drawdown = False
-    smart_risk_strategy = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk")
+    smart_risk_strategy = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk",
+                                       "V10 ADX + Adaptive Risk")
 
     for i in range(1, len(data)):
         date = data.index[i]
@@ -127,12 +144,19 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
             target = entry + stop_distance * rr
             equity_for_risk = max(equity, 0)
             effective_risk_pct = risk_pct
-            if strategy == "V9 Trend + Smart Risk":
+            if strategy in ("V9 Trend + Smart Risk", "V10 ADX + Adaptive Risk"):
                 # Reduce risk as equity falls from its peak.
                 if drawdown_pct <= -6:
                     effective_risk_pct *= 0.25
                 elif drawdown_pct <= -3:
                     effective_risk_pct *= 0.50
+            if strategy == "V10 ADX + Adaptive Risk":
+                # Scale down exposure when BTC's daily ATR is unusually large.
+                atr_pct = (atr / entry * 100) if entry > 0 else 0
+                if atr_pct >= 5:
+                    effective_risk_pct *= 0.50
+                elif atr_pct >= 3.5:
+                    effective_risk_pct *= 0.75
             risk_budget = equity_for_risk * effective_risk_pct / 100
             qty_risk = risk_budget / stop_distance if stop_distance > 0 else 0
             # Cap order size so the buy and entry fee can be funded by cash.
@@ -197,7 +221,7 @@ with st.sidebar:
     atr_mult = st.slider("ATR stop multiplier", 1.0, 4.0, 2.0, 0.25)
     rr = st.slider("Take-profit risk/reward", 1.0, 4.0, 2.0, 0.25)
     fee_pct = st.number_input("Trading fee per side (%)", 0.0, 1.0, 0.1, 0.01)
-    st.subheader("V8 / V9 risk controls")
+    st.subheader("V8 / V9 / V10 risk controls")
     daily_loss_limit = st.slider("Daily loss limit (%)", 0.5, 10.0, 3.0, 0.5)
     drawdown_limit = st.slider("Drawdown shutdown (%)", 5.0, 40.0, 15.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 2, 6, 3)
@@ -217,15 +241,16 @@ cols[2].metric("EMA 20", f"${latest['EMA20']:,.2f}")
 cols[3].metric("EMA 50", f"${latest['EMA50']:,.2f}")
 
 latest_signal = "HOLD"
-if entry_signal(latest, "V8 Smart Risk Controls"):
+if entry_signal(latest, "V10 ADX + Adaptive Risk"):
     latest_signal = "BUY filter met (demo signal)"
 elif latest["EMA20"] < latest["EMA50"] and latest["RSI"] < 48 and latest["MACDHist"] < 0:
     latest_signal = "SELL / AVOID LONG"
-st.subheader("🤖 Current V9 signal")
+st.subheader("🤖 Current V10 signal")
 st.info(f"**{latest_signal}** — uses the latest completed daily candle; does not place orders.")
 
 strategies = ["V5 EMA 20/50 Trend", "V6 EMA + RSI + MACD + ATR",
-               "V8 Smart Risk Controls", "V9 Trend + Smart Risk"]
+               "V8 Smart Risk Controls", "V9 Trend + Smart Risk",
+               "V10 ADX + Adaptive Risk"]
 results = {}
 for strategy in strategies:
     results[strategy] = backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct,
@@ -249,7 +274,7 @@ for name, result in results.items():
         curve_series[name] = result["equity"].set_index("Date")["Equity"]
 st.line_chart(pd.DataFrame(curve_series), use_container_width=True)
 
-selected = st.selectbox("Trade history", strategies, index=3)
+selected = st.selectbox("Trade history", strategies, index=4)
 selected_trades = results[selected]["trades"]
 st.subheader(f"{selected} — closed trades")
 if selected_trades.empty:
@@ -257,9 +282,9 @@ if selected_trades.empty:
 else:
     st.dataframe(selected_trades, use_container_width=True)
     st.download_button("Download trade history CSV", selected_trades.to_csv(index=False),
-                       "btc_v9_trade_history.csv", "text/csv")
+                       "btc_v10_trade_history.csv", "text/csv")
 
 st.subheader("BTC price and indicators")
 st.line_chart(data[["Close", "EMA20", "EMA50"]], use_container_width=True)
 st.line_chart(data[["RSI"]], use_container_width=True)
-st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8 and V9 controls are simulated. V9 reduces risk budget after 3%/6% drawdown thresholds. No future profit is guaranteed.")
+st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8/V9/V10 controls are simulated. V9/V10 reduce risk after 3%/6% drawdown thresholds; V10 also applies an ADX trend filter and scales risk down when ATR volatility is high. No future profit is guaranteed.")
