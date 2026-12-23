@@ -3,197 +3,171 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V5", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — Version 5")
-st.caption("Strategy comparison • Correct equity/drawdown charts • Buy-and-hold benchmark • Demo only")
-st.warning("Educational backtesting only. Not financial advice, not predictive, and not connected to Binance. Daily-close simulation may differ from live fills.")
+st.set_page_config(page_title="BTC AI Trading Assistant V6", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — Version 6")
+st.caption("EMA filter • ATR risk management • V5 comparison • Demo only")
+st.warning("Educational simulation only. Not financial advice and not connected to Binance. Historical results do not predict future performance.")
 
 with st.sidebar:
     st.header("Backtest settings")
-    period = st.selectbox("Historical period", ["1 year", "2 years", "5 years", "Maximum"], index=2)
-    period_map = {"1 year":"1y", "2 years":"2y", "5 years":"5y", "Maximum":"max"}
+    period_label = st.selectbox("Historical period", ["1 year", "2 years", "5 years", "Maximum"], index=2)
+    period_code = {"1 year":"1y", "2 years":"2y", "5 years":"5y", "Maximum":"max"}[period_label]
     starting_balance = st.number_input("Starting balance (USD)", min_value=10.0, max_value=1_000_000.0, value=100.0, step=10.0)
-    risk_pct = st.slider("Risk per trade (%)", 0.5, 5.0, 1.0, 0.5)
-    stop_pct = st.slider("Stop-loss distance (%)", 1.0, 10.0, 3.0, 0.5)
-    rr = st.slider("Take-profit risk/reward", 1.0, 5.0, 2.0, 0.25)
+    risk_pct = st.slider("Risk per trade (%)", 0.25, 3.0, 1.0, 0.25)
+    atr_mult = st.slider("ATR stop multiplier", 1.0, 4.0, 2.0, 0.25)
+    rr = st.slider("Take-profit risk/reward", 1.0, 4.0, 2.0, 0.25)
     fee_pct = st.number_input("Trading fee per side (%)", min_value=0.0, max_value=1.0, value=0.10, step=0.01)
     rsi_period = st.selectbox("RSI period", [14, 21], index=0)
+    trailing_enabled = st.checkbox("Enable trailing stop", value=True)
 
 @st.cache_data(ttl=900)
-def load_data(period_code):
-    df = yf.download("BTC-USD", period=period_code, interval="1d", auto_adjust=True, progress=False)
-    if df.empty:
+def load_data(period, rsi_n):
+    raw = yf.download("BTC-USD", period=period, interval="1d", auto_adjust=True, progress=False)
+    if raw.empty:
         return pd.DataFrame()
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df.rename(columns=str.title)
-    needed = ["Close"]
-    if "Low" in df.columns and "High" in df.columns:
-        needed += ["Low", "High"]
-    df = df[needed].dropna().copy()
-    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
-    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
-    delta = df["Close"].diff()
-    gain = delta.clip(lower=0).rolling(rsi_period).mean()
-    loss = (-delta.clip(upper=0)).rolling(rsi_period).mean()
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    raw.columns = [str(c).title() for c in raw.columns]
+    if not all(c in raw.columns for c in ["Close", "High", "Low"]):
+        return pd.DataFrame()
+    d = raw[["Close", "High", "Low"]].dropna().copy()
+    d["EMA20"] = d["Close"].ewm(span=20, adjust=False).mean()
+    d["EMA50"] = d["Close"].ewm(span=50, adjust=False).mean()
+    delta = d["Close"].diff()
+    gain = delta.clip(lower=0).rolling(rsi_n).mean()
+    loss = (-delta.clip(upper=0)).rolling(rsi_n).mean()
     rs = gain / loss.replace(0, np.nan)
-    df["RSI"] = 100 - (100 / (1 + rs))
-    df["RSI"] = df["RSI"].fillna(50)
-    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
-    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["MACDSignal"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["MACDHist"] = df["MACD"] - df["MACDSignal"]
-    return df
+    d["RSI"] = (100 - 100/(1+rs)).fillna(50)
+    prev = d["Close"].shift(1)
+    tr = pd.concat([d["High"]-d["Low"], (d["High"]-prev).abs(), (d["Low"]-prev).abs()], axis=1).max(axis=1)
+    d["ATR"] = tr.rolling(14).mean().bfill()
+    ema12 = d["Close"].ewm(span=12, adjust=False).mean()
+    ema26 = d["Close"].ewm(span=26, adjust=False).mean()
+    d["MACDHist"] = (ema12-ema26) - (ema12-ema26).ewm(span=9, adjust=False).mean()
+    return d
 
-df = load_data(period_map[period])
+df = load_data(period_code, rsi_period)
 if df.empty or len(df) < 60:
     st.error("Historical data could not be loaded or is insufficient. Refresh and try again.")
     st.stop()
 
-last = df.iloc[-1]
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Latest BTC close", f"${last['Close']:,.2f}")
-c2.metric(f"RSI {rsi_period}", f"{last['RSI']:.2f}")
-c3.metric("EMA 20", f"${last['EMA20']:,.2f}")
-c4.metric("EMA 50", f"${last['EMA50']:,.2f}")
+latest = df.iloc[-1]
+a,b,c,dcol = st.columns(4)
+a.metric("Latest BTC close", f"${latest['Close']:,.2f}")
+b.metric(f"RSI {rsi_period}", f"{latest['RSI']:.2f}")
+c.metric("EMA 20", f"${latest['EMA20']:,.2f}")
+dcol.metric("EMA 50", f"${latest['EMA50']:,.2f}")
 
-# Signals are calculated from each day's indicators, then acted on at the next day's close.
-# This avoids using a signal and price from the same bar as if known beforehand.
-df["ema_signal"] = (df["EMA20"] > df["EMA50"]).astype(int)
-df["rsi_signal"] = ((df["RSI"] < 35) | ((df["RSI"] > 50) & (df["RSI"].shift(1) <= 50))).astype(int)
-df["combo_signal"] = ((df["EMA20"] > df["EMA50"]) & (df["RSI"] > 50) & (df["MACDHist"] > 0)).astype(int)
+# V5 signal: EMA trend. V6 requires EMA trend, RSI confirmation and positive MACD histogram.
+df["v5_signal"] = (df["EMA20"] > df["EMA50"]).astype(int).shift(1).fillna(0)
+df["v6_signal"] = ((df["EMA20"] > df["EMA50"]) & (df["RSI"] >= 50) & (df["MACDHist"] > 0)).astype(int).shift(1).fillna(0)
 
-strategies = {
-    "EMA 20/50 trend": df["ema_signal"].shift(1).fillna(0),
-    "RSI momentum": df["rsi_signal"].shift(1).fillna(0),
-    "Combined EMA + RSI + MACD": df["combo_signal"].shift(1).fillna(0)
-}
-fee = fee_pct / 100
-risk_fraction = risk_pct / 100
-stop_fraction = stop_pct / 100
-target_fraction = stop_fraction * rr
+fee = fee_pct/100
+risk_fraction = risk_pct/100
 
-def backtest(signal, label):
+def simulate(signal, name, adaptive):
     cash = float(starting_balance)
-    units = 0.0
-    entry = 0.0
-    stop = 0.0
-    target = 0.0
-    equity_values, trade_records = [], []
-    in_trade = False
-    prices = df["Close"].values
-    dates = df.index
-    sigs = signal.values.astype(float)
+    qty = 0.0
+    entry = stop = target = peak_price = 0.0
+    entry_date = None
+    in_pos = False
+    trades, equity_values = [], []
+    for i, (date, row) in enumerate(df.iterrows()):
+        price = float(row["Close"])
+        if in_pos:
+            peak_price = max(peak_price, price)
+            if adaptive and trailing_enabled:
+                stop = max(stop, peak_price - max(float(row["ATR"])*atr_mult, entry*0.005))
+            reason = None
+            if price <= stop:
+                reason = "Stop/trailing stop"
+            elif price >= target:
+                reason = "Take-profit"
+            elif float(signal.iloc[i]) <= 0:
+                reason = "Signal exit"
+            if reason:
+                proceeds = qty*price
+                exit_fee = proceeds*fee
+                net = qty*(price-entry) - qty*entry*fee - exit_fee
+                cash += proceeds-exit_fee
+                trades.append({"Strategy":name, "Entry date":entry_date, "Exit date":date,
+                               "Entry price":entry, "Exit price":price, "Units":qty,
+                               "Net P/L (USD)":net, "Return (%)":net/max(qty*entry,1e-9)*100,
+                               "Exit reason":reason})
+                qty=0.0; in_pos=False
+        if not in_pos and float(signal.iloc[i]) > 0:
+            atr_val = max(float(row["ATR"]), price*0.005)
+            stop_dist = max(atr_val*atr_mult, price*0.005) if adaptive else price*0.03
+            risk_cash = max(cash,0)*risk_fraction
+            qty_risk = risk_cash/stop_dist
+            qty_cash = cash/(price*(1+fee))
+            qty = min(qty_risk,qty_cash)
+            if qty>0:
+                entry=price
+                cash -= qty*entry + qty*entry*fee
+                stop=entry-stop_dist
+                target=entry+stop_dist*rr
+                peak_price=entry; entry_date=date; in_pos=True
+        equity_values.append(cash + qty*price if in_pos else cash)
+    if in_pos:
+        price=float(df["Close"].iloc[-1]); date=df.index[-1]
+        proceeds=qty*price; exit_fee=proceeds*fee
+        net=qty*(price-entry)-qty*entry*fee-exit_fee
+        cash += proceeds-exit_fee
+        trades.append({"Strategy":name,"Entry date":entry_date,"Exit date":date,"Entry price":entry,
+                       "Exit price":price,"Units":qty,"Net P/L (USD)":net,
+                       "Return (%)":net/max(qty*entry,1e-9)*100,"Exit reason":"End of period"})
+        equity_values[-1]=cash
+    equity=pd.Series(equity_values,index=df.index,name=name)
+    dd=(equity/equity.cummax()-1)*100
+    t=pd.DataFrame(trades)
+    wins=int((t["Net P/L (USD)"]>0).sum()) if not t.empty else 0
+    losses=int((t["Net P/L (USD)"]<=0).sum()) if not t.empty else 0
+    gw=t.loc[t["Net P/L (USD)"]>0,"Net P/L (USD)"].sum() if not t.empty else 0
+    gl=abs(t.loc[t["Net P/L (USD)"]<=0,"Net P/L (USD)"].sum()) if not t.empty else 0
+    pf=gw/gl if gl else (np.inf if gw>0 else 0)
+    final=float(equity.iloc[-1])
+    stats={"Strategy":name,"Final balance":final,"Net P/L":final-starting_balance,
+           "Return (%)":(final/starting_balance-1)*100,"Closed trades":len(t),
+           "Win rate (%)":wins/len(t)*100 if len(t) else 0,"Max drawdown (%)":float(dd.min()),
+           "Profit factor":pf,"Wins":wins,"Losses":losses}
+    return equity,dd,t,stats
 
-    for i, price in enumerate(prices):
-        date = dates[i]
-        # Daily close only: exit checks use close, not intraday highs/lows.
-        if in_trade and (price <= stop or price >= target or sigs[i] <= 0):
-            exit_price = float(price)
-            gross = units * (exit_price - entry)
-            exit_fee = units * exit_price * fee
-            net = gross - exit_fee
-            cash += units * exit_price - exit_fee
-            trade_records.append({"Strategy":label, "Entry date":entry_date, "Exit date":date,
-                                 "Entry price":entry, "Exit price":exit_price, "Units":units,
-                                 "Net P/L (USD)":net, "Return (%)":(net / max(entry*units, 1e-12))*100,
-                                 "Exit reason":"Stop-loss" if price <= stop else ("Take-profit" if price >= target else "Signal exit")})
-            units, in_trade = 0.0, False
-        if (not in_trade) and sigs[i] > 0:
-            risk_cash = cash * risk_fraction
-            risk_per_unit = float(price) * stop_fraction
-            qty_by_risk = risk_cash / max(risk_per_unit, 1e-12)
-            qty_by_cash = cash / (float(price) * (1 + fee))
-            units = min(qty_by_risk, qty_by_cash)
-            if units > 0:
-                entry = float(price)
-                entry_fee = units * entry * fee
-                cash -= units * entry + entry_fee
-                stop = entry * (1 - stop_fraction)
-                target = entry * (1 + target_fraction)
-                entry_date = date
-                in_trade = True
-        equity = cash + (units * float(price) if in_trade else 0.0)
-        equity_values.append(equity)
+v5=simulate(df["v5_signal"],"V5 EMA 20/50 Trend",False)
+v6=simulate(df["v6_signal"],"V6 EMA + RSI + MACD + ATR",True)
+prices=df["Close"]
+bh_qty=starting_balance/(float(prices.iloc[0])*(1+fee))
+bh=bh_qty*prices*(1-fee)
+bh.iloc[0]=starting_balance
+bh_dd=(bh/bh.cummax()-1)*100
+bh_final=float(bh.iloc[-1])
+bh_stats={"Strategy":"Buy & hold BTC","Final balance":bh_final,"Net P/L":bh_final-starting_balance,
+          "Return (%)":(bh_final/starting_balance-1)*100,"Closed trades":1,
+          "Win rate (%)":100 if bh_final>starting_balance else 0,"Max drawdown (%)":float(bh_dd.min()),
+          "Profit factor":np.nan,"Wins":1,"Losses":0}
 
-    if in_trade:
-        price = float(prices[-1]); date = dates[-1]
-        gross = units * (price - entry)
-        exit_fee = units * price * fee
-        net = gross - exit_fee
-        cash += units * price - exit_fee
-        trade_records.append({"Strategy":label, "Entry date":entry_date, "Exit date":date,
-                             "Entry price":entry, "Exit price":price, "Units":units,
-                             "Net P/L (USD)":net, "Return (%)":(net / max(entry*units, 1e-12))*100,
-                             "Exit reason":"End of period"})
-        equity_values[-1] = cash
-
-    equity = pd.Series(equity_values, index=dates, name=label)
-    trades = pd.DataFrame(trade_records)
-    peak = equity.cummax()
-    drawdown = ((equity / peak) - 1) * 100
-    final_balance = float(equity.iloc[-1])
-    net_profit = final_balance - starting_balance
-    wins = int((trades["Net P/L (USD)"] > 0).sum()) if not trades.empty else 0
-    losses = int((trades["Net P/L (USD)"] <= 0).sum()) if not trades.empty else 0
-    gross_wins = trades.loc[trades["Net P/L (USD)"] > 0, "Net P/L (USD)"].sum() if not trades.empty else 0
-    gross_losses = abs(trades.loc[trades["Net P/L (USD)"] <= 0, "Net P/L (USD)"].sum()) if not trades.empty else 0
-    profit_factor = gross_wins / gross_losses if gross_losses > 0 else (np.inf if gross_wins > 0 else 0)
-    stats = {"Strategy":label, "Final balance":final_balance, "Net P/L":net_profit,
-             "Return (%)":net_profit / starting_balance * 100, "Closed trades":len(trades),
-             "Win rate (%)":wins / len(trades) * 100 if len(trades) else 0,
-             "Max drawdown (%)":float(drawdown.min()), "Profit factor":profit_factor,
-             "Wins":wins, "Losses":losses}
-    return equity, drawdown, trades, stats
-
-results = {}
-for name, sig in strategies.items():
-    results[name] = backtest(sig, name)
-
-# Buy-and-hold benchmark includes fees on buy and sell.
-prices = df["Close"]
-units_bh = starting_balance / (float(prices.iloc[0]) * (1 + fee))
-bh_equity = units_bh * prices * (1 - fee)
-bh_equity.iloc[0] = starting_balance
-bh_dd = ((bh_equity / bh_equity.cummax()) - 1) * 100
-bh_stats = {"Strategy":"Buy & hold BTC", "Final balance":float(bh_equity.iloc[-1]),
-            "Net P/L":float(bh_equity.iloc[-1] - starting_balance),
-            "Return (%)":float((bh_equity.iloc[-1] / starting_balance - 1)*100),
-            "Closed trades":1, "Win rate (%)":100 if bh_equity.iloc[-1] > starting_balance else 0,
-            "Max drawdown (%)":float(bh_dd.min()), "Profit factor":np.nan, "Wins":1, "Losses":0}
-stats_df = pd.DataFrame([r[3] for r in results.values()] + [bh_stats])
-
-st.subheader("Strategy comparison")
-display_stats = stats_df.copy()
-display_stats["Final balance"] = display_stats["Final balance"].map(lambda x:f"${x:,.2f}")
-display_stats["Net P/L"] = display_stats["Net P/L"].map(lambda x:f"${x:,.2f}")
-display_stats["Return (%)"] = display_stats["Return (%)"].map(lambda x:f"{x:.2f}%")
-display_stats["Win rate (%)"] = display_stats["Win rate (%)"].map(lambda x:f"{x:.1f}%")
-display_stats["Max drawdown (%)"] = display_stats["Max drawdown (%)"].map(lambda x:f"{x:.2f}%")
-display_stats["Profit factor"] = display_stats["Profit factor"].map(lambda x:"—" if pd.isna(x) else ("∞" if np.isinf(x) else f"{x:.2f}"))
-st.dataframe(display_stats, use_container_width=True, hide_index=True)
+st.subheader("V5 vs V6 comparison")
+table=pd.DataFrame([v5[3],v6[3],bh_stats])
+pretty=table.copy()
+for col in ["Final balance","Net P/L"]:
+    pretty[col]=pretty[col].map(lambda x:f"${x:,.2f}")
+for col in ["Return (%)","Win rate (%)","Max drawdown (%)"]:
+    pretty[col]=pretty[col].map(lambda x:f"{x:.2f}%")
+pretty["Profit factor"]=pretty["Profit factor"].map(lambda x:"—" if pd.isna(x) else ("∞" if np.isinf(x) else f"{x:.2f}"))
+st.dataframe(pretty,use_container_width=True,hide_index=True)
 
 st.subheader("Equity curve")
-equity_df = pd.DataFrame({name: r[0] for name, r in results.items()})
-equity_df["Buy & hold BTC"] = bh_equity
-st.line_chart(equity_df, y_label="Account value (USD)", use_container_width=True)
-
+st.line_chart(pd.DataFrame({v5[0].name:v5[0],v6[0].name:v6[0],"Buy & hold BTC":bh}),y_label="Equity (USD)",use_container_width=True)
 st.subheader("Drawdown")
-dd_df = pd.DataFrame({name: r[1] for name, r in results.items()})
-dd_df["Buy & hold BTC"] = bh_dd
-st.line_chart(dd_df, y_label="Drawdown (%)", use_container_width=True)
+st.line_chart(pd.DataFrame({v5[1].name:v5[1],v6[1].name:v6[1],"Buy & hold BTC":bh_dd}),y_label="Drawdown (%)",use_container_width=True)
 
-st.subheader("Trade history")
-chosen = st.selectbox("Choose strategy trade history", list(results.keys()))
-trade_df = results[chosen][2]
-if trade_df.empty:
-    st.info("No closed trades for this strategy in the selected period.")
+st.subheader("V6 trade history")
+if v6[2].empty:
+    st.info("No closed V6 trades in this period.")
 else:
-    st.dataframe(trade_df, use_container_width=True, hide_index=True)
-    st.download_button("Download trade history CSV", trade_df.to_csv(index=False).encode("utf-8"), file_name="btc_v5_trade_history.csv", mime="text/csv")
-
+    st.dataframe(v6[2],use_container_width=True,hide_index=True)
+    st.download_button("Download V6 trade history CSV",v6[2].to_csv(index=False).encode("utf-8"),"btc_v6_trade_history.csv","text/csv")
 st.subheader("BTC price and indicators")
-st.line_chart(df[["Close", "EMA20", "EMA50"]], y_label="Price (USD)", use_container_width=True)
-st.line_chart(df[["RSI"]], y_label="RSI", use_container_width=True)
-st.caption("Signals are shifted to the following day to reduce look-ahead bias. This is a simplified close-to-close model; position exposure, fees, and fill assumptions remain imperfect. Historical performance is not a guarantee of future results.")
+st.line_chart(df[["Close","EMA20","EMA50"]],y_label="Price (USD)",use_container_width=True)
+st.line_chart(df[["RSI","MACDHist"]],y_label="Indicator values",use_container_width=True)
+st.caption("V6 is an experimental strategy, not guaranteed to outperform. Signals are shifted one day to reduce look-ahead bias. Close-only modeling simplifies execution and cannot reproduce intraday stop/target fills.")
