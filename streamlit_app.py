@@ -41,13 +41,42 @@ if not data.empty:
         ema20 = close_prices.ewm(span=20, adjust=False).mean()
         ema50 = close_prices.ewm(span=50, adjust=False).mean()
 
+        # Calculate RSI 14
+        delta = close_prices.diff()
+
+        gain = delta.clip(lower=0)
+        loss = -delta.clip(upper=0)
+
+        avg_gain = gain.ewm(
+            alpha=1/14,
+            min_periods=14,
+            adjust=False
+        ).mean()
+
+        avg_loss = loss.ewm(
+            alpha=1/14,
+            min_periods=14,
+            adjust=False
+        ).mean()
+
+        rs = avg_gain / avg_loss
+
+        rsi = 100 - (100 / (1 + rs))
+
         price = float(close_prices.iloc[-1])
+        current_rsi = float(rsi.iloc[-1])
 
         st.metric(
             label="Bitcoin Current Price (USD)",
             value=f"${price:,.2f}"
         )
 
+        st.metric(
+            label="RSI 14",
+            value=f"{current_rsi:.2f}"
+        )
+
+        # Bitcoin chart
         st.subheader("Bitcoin Price Chart with EMA")
 
         fig = go.Figure()
@@ -83,6 +112,40 @@ if not data.empty:
 
         st.plotly_chart(fig, use_container_width=True)
 
+        # RSI chart
+        st.subheader("RSI 14 Indicator")
+
+        rsi_fig = go.Figure()
+
+        rsi_fig.add_trace(go.Scatter(
+            x=rsi.index,
+            y=rsi,
+            mode="lines",
+            name="RSI 14"
+        ))
+
+        rsi_fig.add_hline(
+            y=70,
+            line_dash="dash",
+            annotation_text="Overbought 70"
+        )
+
+        rsi_fig.add_hline(
+            y=30,
+            line_dash="dash",
+            annotation_text="Oversold 30"
+        )
+
+        rsi_fig.update_layout(
+            yaxis_title="RSI",
+            xaxis_title="Date"
+        )
+
+        rsi_fig.update_yaxes(range=[0, 100])
+
+        st.plotly_chart(rsi_fig, use_container_width=True)
+
+        # EMA trend signal
         st.subheader("EMA Market Signal")
 
         if ema20.iloc[-1] > ema50.iloc[-1]:
@@ -92,8 +155,22 @@ if not data.empty:
         else:
             st.info("Neutral trend: EMA 20 and EMA 50 are equal.")
 
+        # RSI interpretation
+        st.subheader("RSI Market Signal")
+
+        if current_rsi < 30:
+            st.success("Oversold condition: RSI is below 30.")
+        elif current_rsi > 70:
+            st.warning("Overbought condition: RSI is above 70.")
+        else:
+            st.info("Neutral RSI condition: RSI is between 30 and 70.")
+
         st.subheader("Market Information")
-        st.dataframe(data.tail(5), use_container_width=True)
+
+        st.dataframe(
+            data.tail(5),
+            use_container_width=True
+        )
 
     else:
         st.error("Bitcoin closing prices are unavailable.")
