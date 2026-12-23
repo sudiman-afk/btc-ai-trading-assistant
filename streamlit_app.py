@@ -3,8 +3,8 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V12", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — V12")
+st.set_page_config(page_title="BTC AI Trading Assistant V13", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — V13")
 st.caption("V9 strategy benchmark + walk-forward validation • Demo only • No live orders")
 
 
@@ -103,7 +103,8 @@ def entry_signal(prev, strategy, filters=None):
 
     checks = []
     if filters.get("Bollinger breakout", False):
-        checks.append(prev["Close"] > prev["BB_MID"])
+        # Require a close above the upper Bollinger Band (20-period, 2 std dev).
+        checks.append(prev["Close"] > prev["BB_UPPER"])
     if filters.get("Stochastic RSI", False):
         checks.append(prev["STOCH_RSI"] > filters.get("Stoch RSI minimum", 50))
     if filters.get("Volume confirmation", False):
