@@ -2,7 +2,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import plotly.express as px
+import plotly.graph_objects as go
 
 st.set_page_config(
     page_title="BTC AI Trading Assistant",
@@ -17,7 +17,7 @@ symbol = "BTC-USD"
 
 data = yf.download(
     symbol,
-    period="1mo",
+    period="3mo",
     interval="1d",
     auto_adjust=True,
     multi_level_index=False
@@ -37,6 +37,10 @@ if not data.empty:
 
     if not close_prices.empty:
 
+        # Calculate EMA indicators
+        ema20 = close_prices.ewm(span=20, adjust=False).mean()
+        ema50 = close_prices.ewm(span=50, adjust=False).mean()
+
         price = float(close_prices.iloc[-1])
 
         st.metric(
@@ -44,38 +48,51 @@ if not data.empty:
             value=f"${price:,.2f}"
         )
 
-        st.subheader("Bitcoin Price Chart")
+        st.subheader("Bitcoin Price Chart with EMA")
 
-        chart_data = pd.DataFrame({
-            "Date": close_prices.index,
-            "Price": close_prices.values
-        })
+        fig = go.Figure()
 
-        fig = px.line(
-            chart_data,
-            x="Date",
-            y="Price",
-            title="BTC/USD Closing Price"
-        )
+        fig.add_trace(go.Scatter(
+            x=close_prices.index,
+            y=close_prices,
+            mode="lines",
+            name="BTC Price"
+        ))
 
-        fig.update_yaxes(
-            tickprefix="$",
-            tickformat=",.0f",
-            range=[
-                float(close_prices.min()) * 0.98,
-                float(close_prices.max()) * 1.02
-            ]
-        )
+        fig.add_trace(go.Scatter(
+            x=ema20.index,
+            y=ema20,
+            mode="lines",
+            name="EMA 20"
+        ))
+
+        fig.add_trace(go.Scatter(
+            x=ema50.index,
+            y=ema50,
+            mode="lines",
+            name="EMA 50"
+        ))
 
         fig.update_layout(
             xaxis_title="Date",
-            yaxis_title="Bitcoin Price (USD)"
+            yaxis_title="Bitcoin Price (USD)",
+            hovermode="x unified"
         )
+
+        fig.update_yaxes(tickprefix="$")
 
         st.plotly_chart(fig, use_container_width=True)
 
-        st.subheader("Market Information")
+        st.subheader("EMA Market Signal")
 
+        if ema20.iloc[-1] > ema50.iloc[-1]:
+            st.success("Bullish trend: EMA 20 is above EMA 50.")
+        elif ema20.iloc[-1] < ema50.iloc[-1]:
+            st.warning("Bearish trend: EMA 20 is below EMA 50.")
+        else:
+            st.info("Neutral trend: EMA 20 and EMA 50 are equal.")
+
+        st.subheader("Market Information")
         st.dataframe(data.tail(5), use_container_width=True)
 
     else:
