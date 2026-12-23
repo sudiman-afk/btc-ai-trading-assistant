@@ -23,7 +23,7 @@ data = yf.download(
 )
 
 if not data.empty:
-    price = float(data["Close"].iloc[-1].iloc[0])
+    price = float(data["Close"].iloc[-1])
 
     st.metric(
         label="Bitcoin Current Price (USD)",
