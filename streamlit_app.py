@@ -3,13 +3,15 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V11", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — V11")
-st.caption("V9 baseline + configurable ADX/RSI filters • Demo only • No live orders")
+st.set_page_config(page_title="BTC AI Trading Assistant V12", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — V12")
+st.caption("V9 strategy benchmark + walk-forward validation • Demo only • No live orders")
+
 
 @st.cache_data(ttl=300)
 def load_data(period):
-    df = yf.download("BTC-USD", period=period, interval="1d", auto_adjust=True, progress=False)
+    df = yf.download("BTC-USD", period=period, interval="1d",
+                     auto_adjust=True, progress=False)
     if df is None or df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
@@ -20,6 +22,7 @@ def load_data(period):
         return pd.DataFrame()
     return df[needed].dropna().copy()
 
+
 def add_indicators(df):
     x = df.copy()
     x["EMA20"] = x["Close"].ewm(span=20, adjust=False).mean()
@@ -29,26 +32,18 @@ def add_indicators(df):
     loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     x["RSI"] = (100 - 100/(1+rs)).fillna(50)
-    macd = x["Close"].ewm(span=12, adjust=False).mean() - x["Close"].ewm(span=26, adjust=False).mean()
+    macd = (x["Close"].ewm(span=12, adjust=False).mean()
+            - x["Close"].ewm(span=26, adjust=False).mean())
     x["MACDHist"] = macd - macd.ewm(span=9, adjust=False).mean()
     prev_close = x["Close"].shift(1)
-    tr = pd.concat([x["High"]-x["Low"], (x["High"]-prev_close).abs(),
+    tr = pd.concat([x["High"]-x["Low"],
+                    (x["High"]-prev_close).abs(),
                     (x["Low"]-prev_close).abs()], axis=1).max(axis=1)
     x["ATR"] = tr.rolling(14, min_periods=14).mean()
-
-    # ADX (14): filter out weak/sideways trends.
-    up_move = x["High"].diff()
-    down_move = -x["Low"].diff()
-    plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
-    minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
-    atr_adx = tr.rolling(14, min_periods=14).mean()
-    plus_di = 100 * plus_dm.rolling(14, min_periods=14).mean() / atr_adx.replace(0, np.nan)
-    minus_di = 100 * minus_dm.rolling(14, min_periods=14).mean() / atr_adx.replace(0, np.nan)
-    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    x["ADX"] = dx.rolling(14, min_periods=14).mean()
     return x.dropna().copy()
 
-def entry_signal(prev, strategy, adx_threshold=20, rsi_threshold=50):
+
+def entry_signal(prev, strategy):
     trend = prev["EMA20"] > prev["EMA50"] and prev["Close"] > prev["EMA20"]
     if strategy == "V5 EMA 20/50 Trend":
         return trend
@@ -56,65 +51,50 @@ def entry_signal(prev, strategy, adx_threshold=20, rsi_threshold=50):
         return trend and prev["RSI"] >= 50 and prev["MACDHist"] > 0
     if strategy == "V8 Smart Risk Controls":
         return trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0
-    if strategy == "V9 Trend + Smart Risk":
-        # V9 keeps V5's simpler trend entry with smart risk controls.
-        return trend and prev["ATR"] > 0
-    if strategy == "V10 ADX + Adaptive Risk":
-        # V10 fixed filter defaults.
-        return (trend and prev["ADX"] >= 20 and prev["RSI"] >= 50 and
-                prev["MACDHist"] > 0 and prev["ATR"] > 0)
-    if strategy == "V11 ADX + RSI Optimizer":
-        # User-configurable trend-strength and momentum thresholds.
-        return (trend and prev["ADX"] >= adx_threshold and prev["RSI"] >= rsi_threshold and
-                prev["MACDHist"] > 0 and prev["ATR"] > 0)
+    # V9 baseline: simple EMA trend entry plus ATR-based risk controls.
     return trend and prev["ATR"] > 0
 
+
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
-             daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
-             adx_threshold=20, rsi_threshold=50):
+             daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days):
     cash = float(initial_cash)
     position = None
     trade_records = []
     equity_records = []
-    peak_equity = initial_cash
-    daily_start_equity = initial_cash
+    peak_equity = float(initial_cash)
+    daily_start_equity = float(initial_cash)
     current_day = None
     loss_streak = 0
     cooldown_until = None
     stopped_for_drawdown = False
-    smart_risk_strategy = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk",
-                                       "V10 ADX + Adaptive Risk", "V11 ADX + RSI Optimizer")
+    smart_risk = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk")
 
     for i in range(1, len(data)):
         date = data.index[i]
         bar = data.iloc[i]
         prev = data.iloc[i-1]
         day = pd.Timestamp(date).date()
-
-        # Snapshot equity at the start of each new daily bar.
         equity_before = cash if position is None else cash + position["qty"] * float(prev["Close"])
         if day != current_day:
             current_day = day
             daily_start_equity = equity_before
 
-        # Exit evaluation first. If stop and target both touched on same bar,
-        # assume stop is hit first (conservative daily OHLC assumption).
         if position is not None:
             stop_hit = float(bar["Low"]) <= position["stop"]
             target_hit = float(bar["High"]) >= position["target"]
             exit_price = None
             exit_reason = None
+            # Conservative daily-bar assumption if both levels trade in one candle.
             if stop_hit:
                 exit_price, exit_reason = position["stop"], "Stop loss"
             elif target_hit:
                 exit_price, exit_reason = position["target"], "Take profit"
-
             if exit_price is not None:
                 qty = position["qty"]
-                gross_pnl = (exit_price - position["entry"]) * qty
                 exit_fee = exit_price * qty * fee_pct / 100
                 cash += exit_price * qty - exit_fee
-                net_pnl = gross_pnl - position["entry_fee"] - exit_fee
+                net_pnl = ((exit_price - position["entry"]) * qty
+                           - position["entry_fee"] - exit_fee)
                 trade_records.append({
                     "Date": date, "Entry date": position["entry_date"],
                     "Entry price": position["entry"], "Exit price": exit_price,
@@ -123,7 +103,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                     "Exit reason": exit_reason
                 })
                 loss_streak = 0 if net_pnl > 0 else loss_streak + 1
-                if smart_risk_strategy and loss_streak >= loss_streak_limit:
+                if smart_risk and loss_streak >= loss_streak_limit:
                     cooldown_until = pd.Timestamp(date) + pd.Timedelta(days=cooldown_days)
                 position = None
 
@@ -131,41 +111,28 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
         peak_equity = max(peak_equity, equity)
         drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0
         daily_change_pct = (equity / daily_start_equity - 1) * 100 if daily_start_equity else 0
-
-        if smart_risk_strategy and drawdown_pct <= -drawdown_limit:
+        if smart_risk and drawdown_pct <= -drawdown_limit:
             stopped_for_drawdown = True
-
         cooldown_active = cooldown_until is not None and pd.Timestamp(date) <= cooldown_until
-        risk_controls_allow = (not smart_risk_strategy or
-                               (not stopped_for_drawdown and daily_change_pct > -daily_loss_limit and
-                                not cooldown_active))
+        allowed = (not smart_risk or
+                   (not stopped_for_drawdown and daily_change_pct > -daily_loss_limit
+                    and not cooldown_active))
 
-        # Signals use yesterday's completed candle; entry occurs at today's open.
-        if position is None and risk_controls_allow and entry_signal(
-                prev, strategy, adx_threshold=adx_threshold, rsi_threshold=rsi_threshold):
+        # Use the previous completed candle; enter at current day's open.
+        if position is None and allowed and entry_signal(prev, strategy):
             entry = float(bar["Open"])
             atr = float(prev["ATR"])
             stop_distance = max(atr * atr_mult, entry * 0.005)
             stop = entry - stop_distance
             target = entry + stop_distance * rr
-            equity_for_risk = max(equity, 0)
-            effective_risk_pct = risk_pct
-            if strategy in ("V9 Trend + Smart Risk", "V10 ADX + Adaptive Risk"):
-                # Reduce risk as equity falls from its peak.
+            effective_risk = risk_pct
+            if strategy == "V9 Trend + Smart Risk":
                 if drawdown_pct <= -6:
-                    effective_risk_pct *= 0.25
+                    effective_risk *= 0.25
                 elif drawdown_pct <= -3:
-                    effective_risk_pct *= 0.50
-            if strategy in ("V10 ADX + Adaptive Risk", "V11 ADX + RSI Optimizer"):
-                # Scale down exposure when BTC's daily ATR is unusually large.
-                atr_pct = (atr / entry * 100) if entry > 0 else 0
-                if atr_pct >= 5:
-                    effective_risk_pct *= 0.50
-                elif atr_pct >= 3.5:
-                    effective_risk_pct *= 0.75
-            risk_budget = equity_for_risk * effective_risk_pct / 100
+                    effective_risk *= 0.50
+            risk_budget = max(equity, 0) * effective_risk / 100
             qty_risk = risk_budget / stop_distance if stop_distance > 0 else 0
-            # Cap order size so the buy and entry fee can be funded by cash.
             qty_cash = cash / (entry * (1 + fee_pct/100)) if entry > 0 else 0
             qty = min(qty_risk, qty_cash)
             if qty > 0:
@@ -173,25 +140,20 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                 cash -= entry * qty + entry_fee
                 position = {"qty": qty, "entry": entry, "entry_date": date,
                             "stop": stop, "target": target, "entry_fee": entry_fee}
-                equity = cash + entry * qty
 
-        if position is not None:
-            equity = cash + position["qty"] * float(bar["Close"])
-        else:
-            equity = cash
+        equity = cash + position["qty"] * float(bar["Close"]) if position else cash
         peak_equity = max(peak_equity, equity)
-        drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0
-        equity_records.append({"Date": date, "Equity": equity, "Drawdown (%)": drawdown_pct})
+        dd = (equity / peak_equity - 1) * 100 if peak_equity else 0
+        equity_records.append({"Date": date, "Equity": equity, "Drawdown (%)": dd})
 
-    # Close open position at final bar close; mark the trade as end-of-test.
     if position is not None:
         last_date = data.index[-1]
         exit_price = float(data.iloc[-1]["Close"])
         qty = position["qty"]
-        gross_pnl = (exit_price - position["entry"]) * qty
         exit_fee = exit_price * qty * fee_pct / 100
         cash += exit_price * qty - exit_fee
-        net_pnl = gross_pnl - position["entry_fee"] - exit_fee
+        net_pnl = ((exit_price - position["entry"]) * qty
+                   - position["entry_fee"] - exit_fee)
         trade_records.append({
             "Date": last_date, "Entry date": position["entry_date"],
             "Entry price": position["entry"], "Exit price": exit_price,
@@ -202,39 +164,78 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
 
     trades = pd.DataFrame(trade_records)
     curve = pd.DataFrame(equity_records)
-    final_equity = float(cash)
     n = len(trades)
     wins = int((trades["Net P/L (USD)"] > 0).sum()) if n else 0
     losses = int((trades["Net P/L (USD)"] <= 0).sum()) if n else 0
     gross_profit = float(trades.loc[trades["Net P/L (USD)"] > 0, "Net P/L (USD)"].sum()) if n else 0.0
     gross_loss = abs(float(trades.loc[trades["Net P/L (USD)"] <= 0, "Net P/L (USD)"].sum())) if n else 0.0
-    profit_factor = gross_profit / gross_loss if gross_loss > 0 else (np.inf if gross_profit > 0 else 0.0)
+    pf = gross_profit / gross_loss if gross_loss > 0 else (np.inf if gross_profit > 0 else 0.0)
     max_dd = float(curve["Drawdown (%)"].min()) if not curve.empty else 0.0
-
     return {
-        "Final balance": final_equity, "Net P/L": final_equity-initial_cash,
-        "Return (%)": (final_equity/initial_cash-1)*100 if initial_cash else 0,
+        "Final balance": float(cash), "Net P/L": float(cash-initial_cash),
+        "Return (%)": (float(cash)/initial_cash-1)*100 if initial_cash else 0,
         "Closed trades": n, "Win rate (%)": wins/n*100 if n else 0,
-        "Max drawdown (%)": max_dd, "Profit factor": profit_factor,
+        "Max drawdown (%)": max_dd, "Profit factor": pf,
         "Wins": wins, "Losses": losses, "trades": trades, "equity": curve
     }
+
+
+def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
+                 daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days):
+    # Expanding training windows; each validation block is strictly later
+    # than its training data. Parameters are fixed, not optimized on validation.
+    n = len(data)
+    folds = [(0.50, 0.65), (0.65, 0.80), (0.80, 1.00)]
+    rows = []
+    validation_curves = []
+    for fold_no, (train_end_frac, val_end_frac) in enumerate(folds, start=1):
+        train_end = int(n * train_end_frac)
+        val_end = int(n * val_end_frac)
+        if train_end < 120 or val_end - train_end < 45:
+            continue
+        train = data.iloc[:train_end].copy()
+        # Include one pre-validation candle for the first next-open signal.
+        validation = data.iloc[max(0, train_end-1):val_end].copy()
+        train_result = backtest(
+            train, "V9 Trend + Smart Risk", initial_cash, risk_pct, rr, fee_pct,
+            atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days)
+        val_result = backtest(
+            validation, "V9 Trend + Smart Risk", initial_cash, risk_pct, rr, fee_pct,
+            atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days)
+        rows.append({
+            "Fold": f"Fold {fold_no}",
+            "Training period": f"{train.index[0].date()} to {train.index[-1].date()}",
+            "Training return (%)": train_result["Return (%)"],
+            "Validation period": f"{validation.index[1].date()} to {validation.index[-1].date()}",
+            "Validation return (%)": val_result["Return (%)"],
+            "Validation max DD (%)": val_result["Max drawdown (%)"],
+            "Validation profit factor": val_result["Profit factor"],
+            "Validation trades": val_result["Closed trades"],
+            "Validation win rate (%)": val_result["Win rate (%)"]
+        })
+        if not val_result["equity"].empty:
+            c = val_result["equity"].copy()
+            c["Date"] = pd.to_datetime(c["Date"])
+            c = c.set_index("Date")["Equity"]
+            c.name = f"Fold {fold_no}"
+            validation_curves.append(c)
+    return pd.DataFrame(rows), validation_curves
+
 
 with st.sidebar:
     st.header("Backtest settings")
     period = st.selectbox("Historical period", ["1y", "2y", "5y", "max"], index=2)
-    initial_cash = st.number_input("Starting balance (USD)", min_value=10.0, max_value=1000000.0, value=100.0, step=10.0)
+    initial_cash = st.number_input("Starting balance (USD)", min_value=10.0,
+                                   max_value=1000000.0, value=100.0, step=10.0)
     risk_pct = st.slider("Risk per trade (%)", 0.25, 3.0, 1.0, 0.25)
     atr_mult = st.slider("ATR stop multiplier", 1.0, 4.0, 2.0, 0.25)
     rr = st.slider("Take-profit risk/reward", 1.0, 4.0, 2.0, 0.25)
     fee_pct = st.number_input("Trading fee per side (%)", 0.0, 1.0, 0.1, 0.01)
-    st.subheader("V8 / V9 / V10 risk controls")
+    st.subheader("Smart risk controls")
     daily_loss_limit = st.slider("Daily loss limit (%)", 0.5, 10.0, 3.0, 0.5)
     drawdown_limit = st.slider("Drawdown shutdown (%)", 5.0, 40.0, 15.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 2, 6, 3)
     cooldown_days = st.slider("Cooldown days", 1, 10, 3)
-    st.subheader("V11 signal filters")
-    adx_threshold = st.slider("V11 ADX threshold", 10, 35, 20, 1)
-    rsi_threshold = st.slider("V11 RSI confirmation", 45, 60, 50, 1)
 
 raw = load_data(period)
 if raw.empty:
@@ -242,6 +243,10 @@ if raw.empty:
     st.stop()
 
 data = add_indicators(raw)
+if len(data) < 180:
+    st.error("Not enough historical candles for walk-forward testing. Select a longer period.")
+    st.stop()
+
 latest = data.iloc[-1]
 cols = st.columns(4)
 cols[0].metric("BTC Price (USD)", f"${latest['Close']:,.2f}")
@@ -249,28 +254,32 @@ cols[1].metric("RSI 14", f"{latest['RSI']:.2f}")
 cols[2].metric("EMA 20", f"${latest['EMA20']:,.2f}")
 cols[3].metric("EMA 50", f"${latest['EMA50']:,.2f}")
 
-latest_signal = "HOLD"
-if entry_signal(latest, "V11 ADX + RSI Optimizer",
-                adx_threshold=adx_threshold, rsi_threshold=rsi_threshold):
-    latest_signal = "BUY filter met (demo signal)"
-elif latest["EMA20"] < latest["EMA50"] and latest["RSI"] < 48 and latest["MACDHist"] < 0:
-    latest_signal = "SELL / AVOID LONG"
-st.subheader("🤖 Current V10 signal")
-st.info(f"**{latest_signal}** — uses the latest completed daily candle; does not place orders.")
+signal = "HOLD"
+if entry_signal(latest, "V9 Trend + Smart Risk"):
+    signal = "BUY filter met (demo signal)"
+elif latest["EMA20"] < latest["EMA50"]:
+    signal = "SELL / AVOID LONG"
+st.subheader("🤖 V9 benchmark signal")
+st.info(f"**{signal}** — based on the latest completed daily candle. No orders are placed.")
 
-strategies = ["V5 EMA 20/50 Trend", "V6 EMA + RSI + MACD + ATR",
-               "V8 Smart Risk Controls", "V9 Trend + Smart Risk",
-               "V10 ADX + Adaptive Risk", "V11 ADX + RSI Optimizer"]
+strategies = [
+    "V5 EMA 20/50 Trend",
+    "V6 EMA + RSI + MACD + ATR",
+    "V8 Smart Risk Controls",
+    "V9 Trend + Smart Risk"
+]
 results = {}
 for strategy in strategies:
-    results[strategy] = backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct,
-                                 atr_mult, daily_loss_limit, drawdown_limit,
-                                 loss_streak_limit, cooldown_days,
-                                 adx_threshold=adx_threshold, rsi_threshold=rsi_threshold)
+    results[strategy] = backtest(
+        data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
+        daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days)
 
 st.subheader("Strategy comparison")
-summary = pd.DataFrame([{k: v for k, v in result.items() if k not in ("trades", "equity")}
-                        for result in results.values()], index=strategies)
+summary = pd.DataFrame(
+    [{k: v for k, v in result.items() if k not in ("trades", "equity")}
+     for result in results.values()],
+    index=strategies
+)
 summary.index.name = "Strategy"
 st.dataframe(summary.style.format({
     "Final balance": "${:,.2f}", "Net P/L": "${:,.2f}",
@@ -278,24 +287,75 @@ st.dataframe(summary.style.format({
     "Max drawdown (%)": "{:.2f}%", "Profit factor": "{:.2f}"
 }), use_container_width=True)
 
-st.subheader("Equity curve")
-curve_series = {}
-for name, result in results.items():
-    if not result["equity"].empty:
-        curve_series[name] = result["equity"].set_index("Date")["Equity"]
-st.line_chart(pd.DataFrame(curve_series), use_container_width=True)
+st.subheader("V12 walk-forward validation — V9 benchmark")
+st.write(
+    "Each fold trains on an earlier expanding historical window and evaluates the "
+    "same fixed V9 rules on the following unseen block. No parameters are tuned "
+    "using the validation block. Each block starts with the selected demo balance."
+)
+folds, validation_curves = walk_forward(
+    data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
+    daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days
+)
+if folds.empty:
+    st.warning("Not enough data for the selected walk-forward windows. Choose 5y or max.")
+else:
+    st.dataframe(folds.style.format({
+        "Training return (%)": "{:.2f}%",
+        "Validation return (%)": "{:.2f}%",
+        "Validation max DD (%)": "{:.2f}%",
+        "Validation profit factor": "{:.2f}",
+        "Validation win rate (%)": "{:.2f}%"
+    }), use_container_width=True)
+    positive = int((folds["Validation return (%)"] > 0).sum())
+    st.metric("Positive validation folds", f"{positive} / {len(folds)}")
+    if positive == len(folds):
+        st.success("All displayed validation windows were profitable in this historical test.")
+    else:
+        st.warning("At least one validation window was not profitable. Treat the strategy as not yet robust.")
+    if validation_curves:
+        st.subheader("Validation equity curves")
+        st.line_chart(pd.concat(validation_curves, axis=1), use_container_width=True)
 
-selected = st.selectbox("Trade history", strategies, index=5)
+st.subheader("V9 monthly performance")
+v9_trades = results["V9 Trend + Smart Risk"]["trades"]
+if v9_trades.empty:
+    st.info("No completed V9 trades in this selected period.")
+else:
+    monthly = v9_trades.copy()
+    monthly["Date"] = pd.to_datetime(monthly["Date"])
+    monthly["Month"] = monthly["Date"].dt.to_period("M").astype(str)
+    monthly_summary = monthly.groupby("Month").agg(
+        Trades=("Net P/L (USD)", "count"),
+        Net_PnL_USD=("Net P/L (USD)", "sum"),
+        Wins=("Net P/L (USD)", lambda s: int((s > 0).sum()))
+    )
+    monthly_summary["Win rate (%)"] = (
+        monthly_summary["Wins"] / monthly_summary["Trades"] * 100
+    )
+    st.dataframe(monthly_summary.style.format({
+        "Net_PnL_USD": "${:,.2f}", "Win rate (%)": "{:.1f}%"
+    }), use_container_width=True)
+
+selected = st.selectbox("Trade history", strategies, index=3)
 selected_trades = results[selected]["trades"]
 st.subheader(f"{selected} — closed trades")
 if selected_trades.empty:
     st.warning("No closed trades under these settings.")
 else:
     st.dataframe(selected_trades, use_container_width=True)
-    st.download_button("Download trade history CSV", selected_trades.to_csv(index=False),
-                       "btc_v11_trade_history.csv", "text/csv")
+    st.download_button("Download trade history CSV",
+                       selected_trades.to_csv(index=False),
+                       "btc_v12_trade_history.csv", "text/csv")
 
 st.subheader("BTC price and indicators")
 st.line_chart(data[["Close", "EMA20", "EMA50"]], use_container_width=True)
 st.line_chart(data[["RSI"]], use_container_width=True)
-st.caption("Backtest assumptions: indicators from prior completed candle, entry at next open, intraday stop/target via daily High/Low; when both touch, stop is assumed first. Fees included at entry and exit. V8/V9/V10/V11 controls are simulated. V9 onward reduces risk after 3%/6% drawdown thresholds; V10/V11 apply ATR volatility scaling. V11 uses configurable ADX and RSI thresholds. No future profit is guaranteed.")
+st.caption(
+    "Assumptions: daily BTC-USD candles; signals use the prior completed candle "
+    "and enter at the next open; if stop and target both touch in one daily candle, "
+    "the stop is assumed first; entry and exit fees are included. Walk-forward "
+    "validation uses fixed V9 rules, expanding training windows and later validation "
+    "blocks. Each fold resets the demo balance and risk-control state. This is a "
+    "historical simulation, not a prediction or live trading system."
+)
