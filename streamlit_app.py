@@ -30,8 +30,18 @@ if not data.empty:
         value=f"${price:,.2f}"
     )
 
-    st.subheader("Bitcoin Price Chart")
-    st.line_chart(data["Close"])
+    
+st.subheader("Bitcoin Price Chart")
+
+close_prices = data["Close"]
+
+if isinstance(close_prices, pd.DataFrame):
+    close_prices = close_prices.iloc[:, 0]
+
+close_prices = close_prices.squeeze()
+
+st.line_chart(close_prices)
+
 
     st.subheader("Market Information")
     st.write(data.tail(5))
