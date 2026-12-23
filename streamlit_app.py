@@ -1,278 +1,236 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
-import plotly.graph_objects as go
+import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V3", page_icon="₿", layout="wide")
+st.set_page_config(page_title="BTC AI Trading Assistant V4", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — Version 4")
+st.caption("Historical backtesting • Risk-based position sizing • Trade report • Demo-only")
 
-# Demo state
-defaults = {"demo_balance": 100.0, "demo_position": None, "demo_history": []}
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-st.title("₿ BTC AI Trading Assistant — Version 3")
-st.caption("Expanded technical analysis and virtual trading. Demo only — no exchange orders.")
+st.warning(
+    "This is an educational, rule-based backtest using historical BTC-USD data. "
+    "It is not a prediction, financial advice, or connected to Binance. "
+    "Trades are simulated at daily closing prices; real execution, slippage, and intraday stop/target fills may differ."
+)
 
 with st.sidebar:
-    st.header("Dashboard Controls")
-    refresh = st.button("🔄 Refresh market data", use_container_width=True)
-    st.caption("Provider: Yahoo Finance (BTC-USD)")
-    st.caption("Daily prices can be delayed.")
-    st.divider()
-    st.subheader("Signal settings")
+    st.header("Backtest settings")
+    period = st.selectbox("Historical period", ["1y", "2y", "5y", "max"], index=1)
+    starting_cash = st.number_input("Starting balance (USD)", min_value=10.0, max_value=1000000.0, value=100.0, step=10.0)
+    risk_pct = st.slider("Risk per trade (%)", min_value=0.5, max_value=5.0, value=1.0, step=0.5)
+    stop_pct = st.slider("Stop-loss distance (%)", min_value=1.0, max_value=10.0, value=3.0, step=0.5)
+    reward_risk = st.slider("Take-profit risk/reward", min_value=1.0, max_value=5.0, value=2.0, step=0.5)
+    fee_pct = st.number_input("Trading fee per side (%)", min_value=0.0, max_value=2.0, value=0.1, step=0.05)
     rsi_period = st.selectbox("RSI period", [14, 21], index=0)
-    sr_period = st.slider("Support/resistance lookback (days)", 10, 60, 30)
+    fetch = st.button("Load data and run backtest", type="primary")
 
-@st.cache_data(ttl=60)
-def load_market_data():
-    return yf.download("BTC-USD", period="1y", interval="1d",
-                       auto_adjust=True, multi_level_index=False)
+@st.cache_data(ttl=900)
+def load_data(period_value):
+    data = yf.download("BTC-USD", period=period_value, interval="1d", auto_adjust=True, progress=False)
+    if data.empty:
+        return pd.DataFrame()
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+    required = ["Close", "High", "Low"]
+    if not all(c in data.columns for c in required):
+        return pd.DataFrame()
+    data = data[required].dropna().copy()
+    data["EMA20"] = data["Close"].ewm(span=20, adjust=False).mean()
+    data["EMA50"] = data["Close"].ewm(span=50, adjust=False).mean()
+    delta = data["Close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1/rsi_period, min_periods=rsi_period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1/rsi_period, min_periods=rsi_period, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    data["RSI"] = 100 - (100 / (1 + rs))
+    data["RSI"] = data["RSI"].fillna(50)
+    exp12 = data["Close"].ewm(span=12, adjust=False).mean()
+    exp26 = data["Close"].ewm(span=26, adjust=False).mean()
+    data["MACD"] = exp12 - exp26
+    data["MACD_signal"] = data["MACD"].ewm(span=9, adjust=False).mean()
+    data["MACD_hist"] = data["MACD"] - data["MACD_signal"]
+    # Signals formed from each day's close; the simulator uses them on the following day's close.
+    data["Entry_signal"] = (
+        (data["EMA20"] > data["EMA50"]) &
+        (data["RSI"].between(40, 70)) &
+        (data["MACD_hist"] > 0)
+    )
+    data["Exit_signal"] = (
+        (data["EMA20"] < data["EMA50"]) |
+        (data["RSI"] >= 75) |
+        (data["MACD_hist"] < 0)
+    )
+    return data
 
-try:
-    data = load_market_data()
-    if refresh:
-        load_market_data.clear()
-        data = load_market_data()
-except Exception as exc:
-    st.error(f"Market data error: {exc}")
-    st.stop()
+def run_backtest(data, cash_start, risk_percent, stop_percent, rr, fee_percent):
+    cash = float(cash_start)
+    units = 0.0
+    entry_price = 0.0
+    stop_price = 0.0
+    target_price = 0.0
+    entry_date = None
+    entry_fee = 0.0
+    risk_dollars = 0.0
+    trades = []
+    curve = []
+    fee_rate = fee_percent / 100.0
+    stop_rate = stop_percent / 100.0
 
+    for i in range(1, len(data)):
+        row = data.iloc[i]
+        prior = data.iloc[i-1]
+        price = float(row["Close"])
+        date = data.index[i]
+
+        # Existing position: close on a prior-day exit signal or close-based stop/target.
+        if units > 0:
+            exit_reason = None
+            if price <= stop_price:
+                exit_reason = "Stop-loss (daily close)"
+            elif price >= target_price:
+                exit_reason = "Take-profit (daily close)"
+            elif bool(prior["Exit_signal"]):
+                exit_reason = "Strategy exit"
+
+            if exit_reason:
+                gross = units * price
+                exit_fee = gross * fee_rate
+                cash += gross - exit_fee
+                net_pnl = (price - entry_price) * units - entry_fee - exit_fee
+                trades.append({
+                    "Entry date": entry_date, "Exit date": date,
+                    "Entry price": entry_price, "Exit price": price,
+                    "Units (BTC)": units, "Stop price": stop_price,
+                    "Target price": target_price, "Exit reason": exit_reason,
+                    "Net P&L (USD)": net_pnl,
+                    "Return (%)": (net_pnl / max(risk_dollars, 0.000001)) * 100
+                })
+                units = 0.0
+                entry_price = 0.0
+                entry_fee = 0.0
+                risk_dollars = 0.0
+
+        # Entry at today's close based on yesterday's completed signal.
+        if units == 0 and bool(prior["Entry_signal"]):
+            stop_price = price * (1 - stop_rate)
+            target_price = price * (1 + stop_rate * rr)
+            risk_cash = cash * (risk_percent / 100.0)
+            risk_per_unit = price - stop_price
+            sized_units = risk_cash / risk_per_unit if risk_per_unit > 0 else 0.0
+            # Keep position affordable, reserving enough cash for buy fee.
+            max_units = cash / (price * (1 + fee_rate))
+            units = min(sized_units, max_units)
+            if units > 0:
+                entry_price = price
+                entry_date = date
+                gross_buy = units * price
+                entry_fee = gross_buy * fee_rate
+                cash -= gross_buy + entry_fee
+                risk_dollars = risk_cash
+            else:
+                units = 0.0
+
+        equity = cash + units * price
+        curve.append({"Date": date, "Equity": equity, "BTC close": price})
+
+    # Close any open position at the last available close for a complete report.
+    if units > 0:
+        last_price = float(data.iloc[-1]["Close"])
+        last_date = data.index[-1]
+        gross = units * last_price
+        exit_fee = gross * fee_rate
+        cash += gross - exit_fee
+        net_pnl = (last_price - entry_price) * units - entry_fee - exit_fee
+        trades.append({
+            "Entry date": entry_date, "Exit date": last_date,
+            "Entry price": entry_price, "Exit price": last_price,
+            "Units (BTC)": units, "Stop price": stop_price,
+            "Target price": target_price, "Exit reason": "End of test",
+            "Net P&L (USD)": net_pnl,
+            "Return (%)": (net_pnl / max(risk_dollars, 0.000001)) * 100
+        })
+        if curve:
+            curve[-1]["Equity"] = cash
+
+    trades_df = pd.DataFrame(trades)
+    curve_df = pd.DataFrame(curve)
+    if not curve_df.empty:
+        curve_df["Date"] = pd.to_datetime(curve_df["Date"])
+        curve_df = curve_df.set_index("Date")
+        curve_df["Peak"] = curve_df["Equity"].cummax()
+        curve_df["Drawdown (%)"] = (curve_df["Equity"] / curve_df["Peak"] - 1) * 100
+    return cash, trades_df, curve_df
+
+if fetch or "bt_data" not in st.session_state:
+    with st.spinner("Downloading Bitcoin historical data and calculating indicators..."):
+        st.session_state.bt_data = load_data(period)
+
+data = st.session_state.get("bt_data", pd.DataFrame())
 if data.empty:
-    st.error("No market data returned. Please refresh later.")
+    st.error("Could not load Bitcoin data. Check your internet connection and tap the button again.")
     st.stop()
 
-close = data["Close"]
-if isinstance(close, pd.DataFrame):
-    close = close.iloc[:, 0]
-close = pd.to_numeric(close.squeeze(), errors="coerce").dropna()
-high = data["High"]
-low = data["Low"]
-if isinstance(high, pd.DataFrame): high = high.iloc[:, 0]
-if isinstance(low, pd.DataFrame): low = low.iloc[:, 0]
-high = pd.to_numeric(high.squeeze(), errors="coerce").reindex(close.index)
-low = pd.to_numeric(low.squeeze(), errors="coerce").reindex(close.index)
+st.subheader("Market dashboard")
+latest = data.iloc[-1]
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Latest BTC close", f"${latest['Close']:,.2f}")
+c2.metric(f"RSI {rsi_period}", f"{latest['RSI']:.2f}")
+c3.metric("EMA 20", f"${latest['EMA20']:,.2f}")
+c4.metric("EMA 50", f"${latest['EMA50']:,.2f}")
 
-if len(close) < 60:
-    st.error("Not enough daily data for analysis.")
-    st.stop()
+st.line_chart(data[["Close", "EMA20", "EMA50"]], use_container_width=True)
+with st.expander("Strategy rules used"):
+    st.markdown("""
+    **Entry:** EMA 20 above EMA 50, RSI between 40 and 70, and MACD histogram positive.
 
-ema20 = close.ewm(span=20, adjust=False).mean()
-ema50 = close.ewm(span=50, adjust=False).mean()
+    **Exit:** EMA 20 below EMA 50, RSI at least 75, or MACD histogram negative.
 
-delta = close.diff()
-gain = delta.clip(lower=0)
-loss = -delta.clip(upper=0)
-avg_gain = gain.ewm(alpha=1/rsi_period, min_periods=rsi_period, adjust=False).mean()
-avg_loss = loss.ewm(alpha=1/rsi_period, min_periods=rsi_period, adjust=False).mean()
-rs = avg_gain / avg_loss.replace(0, float("nan"))
-rsi = (100 - (100 / (1 + rs))).fillna(50)
+    **Risk sizing:** quantity is calculated so the planned stop distance risks the selected percentage of the current cash balance, subject to available cash.
 
-macd_line = close.ewm(span=12, adjust=False).mean() - close.ewm(span=26, adjust=False).mean()
-macd_signal = macd_line.ewm(span=9, adjust=False).mean()
-macd_hist = macd_line - macd_signal
+    Signals are calculated after a daily candle closes and used on the next daily close. Stop-loss and take-profit are checked against closing prices only.
+    """)
 
-price = float(close.iloc[-1])
-rsi_now = float(rsi.iloc[-1])
-ema20_now = float(ema20.iloc[-1])
-ema50_now = float(ema50.iloc[-1])
-macd_now = float(macd_line.iloc[-1])
-macd_sig_now = float(macd_signal.iloc[-1])
-hist_now = float(macd_hist.iloc[-1])
+final_balance, trades_df, curve_df = run_backtest(data, starting_cash, risk_pct, stop_pct, reward_risk, fee_pct)
+total_return = (final_balance / starting_cash - 1) * 100
+n_trades = len(trades_df)
+wins = int((trades_df["Net P&L (USD)"] > 0).sum()) if n_trades else 0
+losses = int((trades_df["Net P&L (USD)"] <= 0).sum()) if n_trades else 0
+win_rate = wins / n_trades * 100 if n_trades else 0.0
+max_drawdown = float(curve_df["Drawdown (%)"].min()) if not curve_df.empty else 0.0
+net_profit = final_balance - starting_cash
 
-support = float(low.tail(sr_period).min())
-resistance = float(high.tail(sr_period).max())
+st.subheader("Historical backtest results")
+m1, m2, m3, m4, m5 = st.columns(5)
+m1.metric("Final balance", f"${final_balance:,.2f}")
+m2.metric("Net profit/loss", f"${net_profit:,.2f}", f"{total_return:.2f}%")
+m3.metric("Closed trades", str(n_trades))
+m4.metric("Win rate", f"{win_rate:.1f}%")
+m5.metric("Max drawdown", f"{max_drawdown:.2f}%")
 
-# Transparent weighted rule-based signal (not machine-learning AI)
-score = 0
-reasons = []
-if ema20_now > ema50_now:
-    score += 1
-    reasons.append("EMA20 is above EMA50 (bullish trend)")
+st.write("**Equity curve**")
+if not curve_df.empty:
+    st.line_chart(curve_df[["Equity"]], use_container_width=True)
+    st.write("**Drawdown**")
+    st.line_chart(curve_df[["Drawdown (%)"]], use_container_width=True)
+
+if n_trades:
+    avg_win = trades_df.loc[trades_df["Net P&L (USD)"] > 0, "Net P&L (USD)"].mean()
+    avg_loss = trades_df.loc[trades_df["Net P&L (USD)"] <= 0, "Net P&L (USD)"].mean()
+    profit_factor = (
+        trades_df.loc[trades_df["Net P&L (USD)"] > 0, "Net P&L (USD)"].sum() /
+        abs(trades_df.loc[trades_df["Net P&L (USD)"] <= 0, "Net P&L (USD)"].sum())
+        if (trades_df["Net P&L (USD)"] <= 0).any() and
+        abs(trades_df.loc[trades_df["Net P&L (USD)"] <= 0, "Net P&L (USD)"].sum()) > 0
+        else np.nan
+    )
+    a, b, c = st.columns(3)
+    a.metric("Average winning trade", f"${avg_win:,.2f}" if pd.notna(avg_win) else "—")
+    b.metric("Average losing trade", f"${avg_loss:,.2f}" if pd.notna(avg_loss) else "—")
+    c.metric("Profit factor", f"{profit_factor:.2f}" if pd.notna(profit_factor) else "—")
+    st.write("**Trade history**")
+    st.dataframe(trades_df, use_container_width=True, hide_index=True)
+    csv = trades_df.to_csv(index=False).encode("utf-8")
+    st.download_button("Download trade history CSV", data=csv, file_name="btc_backtest_trades_v4.csv", mime="text/csv")
 else:
-    score -= 1
-    reasons.append("EMA20 is below EMA50 (bearish trend)")
-if rsi_now >= 55:
-    score += 1
-    reasons.append(f"RSI {rsi_now:.1f} is above 55 (positive momentum)")
-elif rsi_now <= 45:
-    score -= 1
-    reasons.append(f"RSI {rsi_now:.1f} is below 45 (negative momentum)")
-else:
-    reasons.append(f"RSI {rsi_now:.1f} is in the neutral zone")
-if hist_now > 0:
-    score += 1
-    reasons.append("MACD histogram is positive")
-else:
-    score -= 1
-    reasons.append("MACD histogram is negative")
+    st.info("No trades were triggered for these settings and historical data. Try another period or settings; don't change settings only to chase a positive result.")
 
-if score >= 2:
-    signal = "BUY"
-    signal_note = "Several indicators lean bullish."
-elif score <= -2:
-    signal = "SELL"
-    signal_note = "Several indicators lean bearish."
-else:
-    signal = "HOLD"
-    signal_note = "Indicators are mixed; wait for clearer alignment."
-
-st.subheader("Market Dashboard")
-c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("BTC latest daily close", f"${price:,.2f}")
-c2.metric(f"RSI {rsi_period}", f"{rsi_now:.2f}")
-c3.metric("EMA 20", f"${ema20_now:,.2f}")
-c4.metric("EMA 50", f"${ema50_now:,.2f}")
-c5.metric("MACD histogram", f"${hist_now:,.2f}")
-
-st.subheader("🤖 Trading Signal")
-if signal == "BUY":
-    st.success(f"Signal: {signal} — {signal_note}")
-elif signal == "SELL":
-    st.error(f"Signal: {signal} — {signal_note}")
-else:
-    st.warning(f"Signal: {signal} — {signal_note}")
-st.write("**Analysis reasons**")
-for reason in reasons:
-    st.write(f"• {reason}")
-st.caption("This is a transparent rule-based indicator, not predictive AI or financial advice.")
-
-st.subheader("BTC Price, EMA 20 & EMA 50")
-fig = go.Figure()
-fig.add_trace(go.Scatter(x=close.index, y=close, name="BTC Price"))
-fig.add_trace(go.Scatter(x=ema20.index, y=ema20, name="EMA 20"))
-fig.add_trace(go.Scatter(x=ema50.index, y=ema50, name="EMA 50"))
-fig.add_hline(y=support, line_dash="dot", annotation_text="Support (lookback low)")
-fig.add_hline(y=resistance, line_dash="dot", annotation_text="Resistance (lookback high)")
-fig.update_layout(height=430, hovermode="x unified", yaxis_tickprefix="$")
-st.plotly_chart(fig, use_container_width=True)
-
-left, right = st.columns(2)
-with left:
-    st.subheader(f"RSI {rsi_period}")
-    rf = go.Figure()
-    rf.add_trace(go.Scatter(x=rsi.index, y=rsi, name="RSI"))
-    rf.add_hline(y=70, line_dash="dash", annotation_text="Overbought 70")
-    rf.add_hline(y=30, line_dash="dash", annotation_text="Oversold 30")
-    rf.update_layout(height=280, yaxis_range=[0, 100])
-    st.plotly_chart(rf, use_container_width=True)
-with right:
-    st.subheader("MACD")
-    mf = go.Figure()
-    mf.add_trace(go.Scatter(x=macd_line.index, y=macd_line, name="MACD"))
-    mf.add_trace(go.Scatter(x=macd_signal.index, y=macd_signal, name="Signal"))
-    mf.add_trace(go.Bar(x=macd_hist.index, y=macd_hist, name="Histogram"))
-    mf.update_layout(height=280, hovermode="x unified")
-    st.plotly_chart(mf, use_container_width=True)
-
-st.subheader("📍 Support & Resistance")
-s1, s2, s3 = st.columns(3)
-s1.metric("Support estimate", f"${support:,.2f}")
-s2.metric("Latest close", f"${price:,.2f}")
-s3.metric("Resistance estimate", f"${resistance:,.2f}")
-st.caption(f"Levels use the lowest low and highest high over the last {sr_period} daily candles; they are estimates.")
-
-st.header("💰 Virtual Trading Simulator")
-st.info("Demo only. This app does not connect to Binance or place real orders.")
-position = st.session_state.demo_position
-
-# Evaluate stop loss/take profit only at latest daily close
-if position is not None:
-    exit_reason = None
-    if price <= position["stop_loss"]:
-        exit_reason = "Stop Loss"
-    elif price >= position["take_profit"]:
-        exit_reason = "Take Profit"
-    if exit_reason:
-        proceeds = position["quantity"] * price
-        pnl = proceeds - position["invested"]
-        st.session_state.demo_balance += proceeds
-        st.session_state.demo_history.append({
-            "Type": "AUTO SELL", "Entry Price": position["entry_price"],
-            "Exit Price": price, "Quantity BTC": position["quantity"],
-            "Invested USD": position["invested"], "Profit/Loss USD": pnl,
-            "Reason": exit_reason, "Date": str(close.index[-1])
-        })
-        st.session_state.demo_position = None
-        st.warning(f"{exit_reason} was triggered at the latest daily close. Demo P/L: ${pnl:.2f}")
-        st.rerun()
-
-position = st.session_state.demo_position
-if position is None:
-    equity = float(st.session_state.demo_balance)
-    unrealized = 0.0
-else:
-    market_value = position["quantity"] * price
-    equity = float(st.session_state.demo_balance) + market_value
-    unrealized = market_value - position["invested"]
-
-m1, m2, m3 = st.columns(3)
-m1.metric("Demo Cash Balance", f"${st.session_state.demo_balance:.2f}")
-m2.metric("Account Equity", f"${equity:.2f}")
-m3.metric("Unrealized P/L", f"${unrealized:.2f}")
-
-history = pd.DataFrame(st.session_state.demo_history)
-count = len(history)
-wins = int((history["Profit/Loss USD"] > 0).sum()) if count else 0
-losses = int((history["Profit/Loss USD"] < 0).sum()) if count else 0
-win_rate = (wins / count * 100) if count else 0.0
-realized = float(history["Profit/Loss USD"].sum()) if count else 0.0
-stats = st.columns(4)
-stats[0].metric("Closed Trades", count)
-stats[1].metric("Winning Trades", wins)
-stats[2].metric("Losing Trades", losses)
-stats[3].metric("Win Rate", f"{win_rate:.1f}%")
-st.metric("Total Realized Demo P/L", f"${realized:.2f}")
-
-if position is None:
-    max_amount = max(1.0, float(st.session_state.demo_balance))
-    amount = st.number_input("Amount to invest (USD)", min_value=1.0,
-                             max_value=max_amount, value=min(10.0, max_amount), step=1.0)
-    stop_pct = st.slider("Stop Loss (%)", 1, 20, 5)
-    target_pct = st.slider("Take Profit (%)", 1, 50, 10)
-    st.caption(f"Estimated stop: ${price*(1-stop_pct/100):,.2f} | Take profit: ${price*(1+target_pct/100):,.2f}")
-    if st.button("🟢 BUY BTC (Virtual)", disabled=amount > st.session_state.demo_balance):
-        qty = amount / price
-        st.session_state.demo_balance -= amount
-        st.session_state.demo_position = {
-            "entry_price": price, "quantity": qty, "invested": amount,
-            "stop_loss": price*(1-stop_pct/100), "take_profit": price*(1+target_pct/100)
-        }
-        st.success(f"Virtual position opened: {qty:.8f} BTC.")
-        st.rerun()
-else:
-    st.write(f"**Open virtual position** | Entry: ${position['entry_price']:,.2f} | Quantity: {position['quantity']:.8f} BTC | Invested: ${position['invested']:.2f}")
-    st.write(f"Stop Loss: ${position['stop_loss']:,.2f} | Take Profit: ${position['take_profit']:,.2f}")
-    st.write(f"Estimated current P/L: ${unrealized:.2f}")
-    if st.button("🔴 SELL BTC (Virtual) — Close Position"):
-        proceeds = position["quantity"] * price
-        pnl = proceeds - position["invested"]
-        st.session_state.demo_balance += proceeds
-        st.session_state.demo_history.append({
-            "Type": "MANUAL SELL", "Entry Price": position["entry_price"],
-            "Exit Price": price, "Quantity BTC": position["quantity"],
-            "Invested USD": position["invested"], "Profit/Loss USD": pnl,
-            "Reason": "Manual close", "Date": str(close.index[-1])
-        })
-        st.session_state.demo_position = None
-        st.success(f"Virtual position closed. Demo P/L: ${pnl:.2f}")
-        st.rerun()
-
-st.subheader("📊 Virtual Trade History")
-if not history.empty:
-    st.dataframe(history, use_container_width=True)
-    st.download_button("Download trade history CSV", history.to_csv(index=False),
-                       file_name="btc_virtual_trade_history.csv", mime="text/csv")
-    equity_curve = [100.0]
-    for pnl in history["Profit/Loss USD"].tolist():
-        equity_curve.append(equity_curve[-1] + float(pnl))
-    ec = go.Figure()
-    ec.add_trace(go.Scatter(x=list(range(len(equity_curve))), y=equity_curve,
-                            mode="lines+markers", name="Demo equity from closed trades"))
-    ec.update_layout(title="Demo Equity Curve", xaxis_title="Closed trade count",
-                     yaxis_title="USD", height=300)
-    st.plotly_chart(ec, use_container_width=True)
-else:
-    st.write("No virtual trades completed yet.")
-
-st.warning("Simulator checks stop-loss/take-profit only against the latest daily close when the app refreshes. No tick-level execution. Session history may reset after app restart.")
+st.caption("V4 uses a transparent indicator strategy for learning. Backtest results do not guarantee future performance. Review fees, market risk, and strategy limitations before any real-money decision.")
