@@ -17,7 +17,7 @@ def load_data(period):
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df.columns = [str(c).title() for c in df.columns]
-    needed = ["Open", "High", "Low", "Close"]
+    needed = ["Open", "High", "Low", "Close", "Volume"]
     if not all(c in df.columns for c in needed):
         return pd.DataFrame()
     return df[needed].dropna().copy()
@@ -40,10 +40,55 @@ def add_indicators(df):
                     (x["High"]-prev_close).abs(),
                     (x["Low"]-prev_close).abs()], axis=1).max(axis=1)
     x["ATR"] = tr.rolling(14, min_periods=14).mean()
+
+    # Optional V13 confirmation indicators.
+    x["BB_MID"] = x["Close"].rolling(20).mean()
+    bb_std = x["Close"].rolling(20).std()
+    x["BB_UPPER"] = x["BB_MID"] + 2 * bb_std
+    x["BB_LOWER"] = x["BB_MID"] - 2 * bb_std
+
+    rsi_low = x["RSI"].rolling(14).min()
+    rsi_high = x["RSI"].rolling(14).max()
+    x["STOCH_RSI"] = ((x["RSI"] - rsi_low) /
+                      (rsi_high - rsi_low).replace(0, np.nan) * 100)
+
+    x["VOL_SMA20"] = x["Volume"].rolling(20).mean()
+    tp = (x["High"] + x["Low"] + x["Close"]) / 3
+    tp_sma = tp.rolling(20).mean()
+    mean_dev = tp.rolling(20).apply(
+        lambda a: np.mean(np.abs(a - np.mean(a))), raw=True)
+    x["CCI"] = (tp - tp_sma) / (0.015 * mean_dev.replace(0, np.nan))
+
+    # Classic ATR-based Supertrend direction.
+    mid = (x["High"] + x["Low"]) / 2
+    basic_upper = mid + 3 * x["ATR"]
+    basic_lower = mid - 3 * x["ATR"]
+    final_upper = basic_upper.copy()
+    final_lower = basic_lower.copy()
+    st_dir = pd.Series(index=x.index, dtype=float)
+    for j in range(len(x)):
+        if j == 0 or pd.isna(x["ATR"].iloc[j]):
+            st_dir.iloc[j] = 1
+            continue
+        if basic_upper.iloc[j] < final_upper.iloc[j-1] or x["Close"].iloc[j-1] > final_upper.iloc[j-1]:
+            final_upper.iloc[j] = basic_upper.iloc[j]
+        else:
+            final_upper.iloc[j] = final_upper.iloc[j-1]
+        if basic_lower.iloc[j] > final_lower.iloc[j-1] or x["Close"].iloc[j-1] < final_lower.iloc[j-1]:
+            final_lower.iloc[j] = basic_lower.iloc[j]
+        else:
+            final_lower.iloc[j] = final_lower.iloc[j-1]
+        if st_dir.iloc[j-1] < 0 and x["Close"].iloc[j] > final_upper.iloc[j]:
+            st_dir.iloc[j] = 1
+        elif st_dir.iloc[j-1] > 0 and x["Close"].iloc[j] < final_lower.iloc[j]:
+            st_dir.iloc[j] = -1
+        else:
+            st_dir.iloc[j] = st_dir.iloc[j-1]
+    x["SUPERTREND_DIR"] = st_dir
     return x.dropna().copy()
 
 
-def entry_signal(prev, strategy):
+def entry_signal(prev, strategy, filters=None):
     trend = prev["EMA20"] > prev["EMA50"] and prev["Close"] > prev["EMA20"]
     if strategy == "V5 EMA 20/50 Trend":
         return trend
@@ -51,12 +96,29 @@ def entry_signal(prev, strategy):
         return trend and prev["RSI"] >= 50 and prev["MACDHist"] > 0
     if strategy == "V8 Smart Risk Controls":
         return trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0
-    # V9 baseline: simple EMA trend entry plus ATR-based risk controls.
-    return trend and prev["ATR"] > 0
+
+    base = trend and prev["ATR"] > 0
+    if strategy != "V13 Indicator Switchboard" or not filters:
+        return base
+
+    checks = []
+    if filters.get("Bollinger breakout", False):
+        checks.append(prev["Close"] > prev["BB_MID"])
+    if filters.get("Stochastic RSI", False):
+        checks.append(prev["STOCH_RSI"] > filters.get("Stoch RSI minimum", 50))
+    if filters.get("Volume confirmation", False):
+        checks.append(prev["Volume"] > prev["VOL_SMA20"])
+    if filters.get("CCI confirmation", False):
+        checks.append(prev["CCI"] > filters.get("CCI minimum", 0))
+    if filters.get("Supertrend", False):
+        checks.append(prev["SUPERTREND_DIR"] > 0)
+
+    # Only enabled filters are required; with none selected V13 equals V9.
+    return base and all(checks)
 
 
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
-             daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days):
+             daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days, filters=None):
     cash = float(initial_cash)
     position = None
     trade_records = []
@@ -67,7 +129,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     loss_streak = 0
     cooldown_until = None
     stopped_for_drawdown = False
-    smart_risk = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk")
+    smart_risk = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk", "V13 Indicator Switchboard")
 
     for i in range(1, len(data)):
         date = data.index[i]
@@ -119,14 +181,14 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                     and not cooldown_active))
 
         # Use the previous completed candle; enter at current day's open.
-        if position is None and allowed and entry_signal(prev, strategy):
+        if position is None and allowed and entry_signal(prev, strategy, filters):
             entry = float(bar["Open"])
             atr = float(prev["ATR"])
             stop_distance = max(atr * atr_mult, entry * 0.005)
             stop = entry - stop_distance
             target = entry + stop_distance * rr
             effective_risk = risk_pct
-            if strategy == "V9 Trend + Smart Risk":
+            if strategy in ("V9 Trend + Smart Risk", "V13 Indicator Switchboard"):
                 if drawdown_pct <= -6:
                     effective_risk *= 0.25
                 elif drawdown_pct <= -3:
@@ -181,7 +243,8 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
 
 
 def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
-                 daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days):
+                 daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
+                 strategy="V9 Trend + Smart Risk", filters=None):
     # Expanding training windows; each validation block is strictly later
     # than its training data. Parameters are fixed, not optimized on validation.
     n = len(data)
@@ -197,11 +260,11 @@ def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
         # Include one pre-validation candle for the first next-open signal.
         validation = data.iloc[max(0, train_end-1):val_end].copy()
         train_result = backtest(
-            train, "V9 Trend + Smart Risk", initial_cash, risk_pct, rr, fee_pct,
-            atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days)
+            train, strategy, initial_cash, risk_pct, rr, fee_pct,
+            atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days, filters)
         val_result = backtest(
-            validation, "V9 Trend + Smart Risk", initial_cash, risk_pct, rr, fee_pct,
-            atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days)
+            validation, strategy, initial_cash, risk_pct, rr, fee_pct,
+            atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days, filters)
         rows.append({
             "Fold": f"Fold {fold_no}",
             "Training period": f"{train.index[0].date()} to {train.index[-1].date()}",
@@ -236,6 +299,17 @@ with st.sidebar:
     drawdown_limit = st.slider("Drawdown shutdown (%)", 5.0, 40.0, 15.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 2, 6, 3)
     cooldown_days = st.slider("Cooldown days", 1, 10, 3)
+    st.subheader("V13 indicator switchboard")
+    st.caption("Enable one filter at a time initially, then test combinations.")
+    v13_filters = {
+        "Bollinger breakout": st.checkbox("Bollinger confirmation", value=False),
+        "Stochastic RSI": st.checkbox("Stochastic RSI confirmation", value=False),
+        "Volume confirmation": st.checkbox("Volume confirmation", value=False),
+        "CCI confirmation": st.checkbox("CCI confirmation", value=False),
+        "Supertrend": st.checkbox("Supertrend confirmation", value=False),
+        "Stoch RSI minimum": st.slider("Stoch RSI minimum", 20, 80, 50),
+        "CCI minimum": st.slider("CCI minimum", -100, 100, 0, 10)
+    }
 
 raw = load_data(period)
 if raw.empty:
@@ -261,18 +335,22 @@ elif latest["EMA20"] < latest["EMA50"]:
     signal = "SELL / AVOID LONG"
 st.subheader("🤖 V9 benchmark signal")
 st.info(f"**{signal}** — based on the latest completed daily candle. No orders are placed.")
+v13_latest_signal = entry_signal(latest, "V13 Indicator Switchboard", v13_filters)
+st.caption(f"V13 selected-filter signal: {'BUY filter met' if v13_latest_signal else 'HOLD / filters not met'}")
 
 strategies = [
     "V5 EMA 20/50 Trend",
     "V6 EMA + RSI + MACD + ATR",
     "V8 Smart Risk Controls",
-    "V9 Trend + Smart Risk"
+    "V9 Trend + Smart Risk",
+    "V13 Indicator Switchboard"
 ]
 results = {}
 for strategy in strategies:
     results[strategy] = backtest(
         data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
-        daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days)
+        daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
+        v13_filters if strategy == "V13 Indicator Switchboard" else None)
 
 st.subheader("Strategy comparison")
 summary = pd.DataFrame(
@@ -316,6 +394,26 @@ else:
     if validation_curves:
         st.subheader("Validation equity curves")
         st.line_chart(pd.concat(validation_curves, axis=1), use_container_width=True)
+
+st.subheader("V13 walk-forward validation")
+st.write("The selected V13 indicator filters are tested on the same later unseen windows.")
+v13_folds, v13_validation_curves = walk_forward(
+    data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
+    daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
+    strategy="V13 Indicator Switchboard", filters=v13_filters
+)
+if v13_folds.empty:
+    st.warning("Not enough data for V13 walk-forward windows.")
+else:
+    st.dataframe(v13_folds.style.format({
+        "Training return (%)": "{:.2f}%",
+        "Validation return (%)": "{:.2f}%",
+        "Validation max DD (%)": "{:.2f}%",
+        "Validation profit factor": "{:.2f}",
+        "Validation win rate (%)": "{:.2f}%"
+    }), use_container_width=True)
+    st.metric("V13 positive validation folds",
+              f"{int((v13_folds['Validation return (%)'] > 0).sum())} / {len(v13_folds)}")
 
 st.subheader("V9 monthly performance")
 v9_trades = results["V9 Trend + Smart Risk"]["trades"]
