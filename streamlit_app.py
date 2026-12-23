@@ -18,7 +18,8 @@ data = yf.download(
     symbol,
     period="1mo",
     interval="1d",
-    auto_adjust=True
+    auto_adjust=True,
+    multi_level_index=False
 )
 
 if not data.empty:
