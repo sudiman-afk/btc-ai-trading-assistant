@@ -42,8 +42,7 @@ close_prices = close_prices.squeeze()
 
 st.line_chart(close_prices)
 
-
-    st.subheader("Market Information")
+st.subheader("Market Information")
     st.write(data.tail(5))
 else:
     st.error("Unable to retrieve Bitcoin market data.")
