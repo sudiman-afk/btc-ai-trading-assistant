@@ -257,6 +257,33 @@ def signal_diagnostics(data, filters=None):
     return base_count, filtered_count
 
 
+def per_filter_diagnostics(data, filters=None):
+    """For each baseline trend candidate, count individual indicator pass/fail results."""
+    filters = filters or {}
+    names = {
+        "Bollinger": ("Bollinger breakout", lambda row: row["Close"] > row["BB_UPPER"]),
+        "Stoch RSI": ("Stochastic RSI", lambda row: row["STOCH_RSI"] > filters.get("Stoch RSI minimum", 50)),
+        "Volume": ("Volume confirmation", lambda row: row["Volume"] > row["VOL_SMA20"]),
+        "CCI": ("CCI confirmation", lambda row: row["CCI"] > filters.get("CCI minimum", 0)),
+        "Supertrend": ("Supertrend", lambda row: row["SUPERTREND_DIR"] > 0),
+    }
+    counts = {label: {"Pass": 0, "Fail": 0} for label in names}
+    candidates = 0
+    for i in range(1, len(data)):
+        row = data.iloc[i - 1]
+        base = row["EMA20"] > row["EMA50"] and row["Close"] > row["EMA20"] and row["ATR"] > 0
+        if not base:
+            continue
+        candidates += 1
+        for label, (filter_key, condition) in names.items():
+            try:
+                passed = bool(condition(row))
+            except (TypeError, ValueError, KeyError):
+                passed = False
+            counts[label]["Pass" if passed else "Fail"] += 1
+    return candidates, counts
+
+
 def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                  daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
                  strategy="V9 Trend + Smart Risk", filters=None):
@@ -281,9 +308,17 @@ def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
             validation, strategy, initial_cash, risk_pct, rr, fee_pct,
             atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days, filters)
         train_base_signals, train_filtered_signals = signal_diagnostics(train, filters)
+        train_candidates, train_filter_counts = per_filter_diagnostics(train, filters)
         # Skip the first validation candle because it is the training boundary candle.
         val_for_diagnostics = validation.iloc[1:].copy()
         val_base_signals, val_filtered_signals = signal_diagnostics(val_for_diagnostics, filters)
+        val_candidates, val_filter_counts = per_filter_diagnostics(val_for_diagnostics, filters)
+        detail_columns = {}
+        for filter_label in ("Bollinger", "Stoch RSI", "Volume", "CCI", "Supertrend"):
+            detail_columns[f"Training {filter_label} pass"] = train_filter_counts[filter_label]["Pass"]
+            detail_columns[f"Training {filter_label} fail"] = train_filter_counts[filter_label]["Fail"]
+            detail_columns[f"Validation {filter_label} pass"] = val_filter_counts[filter_label]["Pass"]
+            detail_columns[f"Validation {filter_label} fail"] = val_filter_counts[filter_label]["Fail"]
         rows.append({
             "Fold": f"Fold {fold_no}",
             "Training period": f"{train.index[0].date()} to {train.index[-1].date()}",
@@ -297,7 +332,8 @@ def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
             "Validation max DD (%)": val_result["Max drawdown (%)"],
             "Validation profit factor": val_result["Profit factor"],
             "Validation trades": val_result["Closed trades"],
-            "Validation win rate (%)": val_result["Win rate (%)"]
+            "Validation win rate (%)": val_result["Win rate (%)"],
+            **detail_columns
         })
         if not val_result["equity"].empty:
             c = val_result["equity"].copy()
@@ -422,6 +458,7 @@ st.subheader("V13 walk-forward validation — selected filters")
 enabled_v13 = [name for name in ("Bollinger breakout", "Stochastic RSI", "Volume confirmation", "CCI confirmation", "Supertrend") if v13_filters.get(name)]
 st.write("Selected V13 filters: " + (", ".join(enabled_v13) if enabled_v13 else "None (V13 behaves like the V9 baseline)."))
 st.caption("Signal diagnostic columns show how many baseline trend setups pass the selected V13 filters. If filters are enabled, filtered signal counts should be no greater than baseline counts.")
+st.caption("Per-filter Pass/Fail columns count each indicator separately among baseline trend candidates, regardless of whether that filter is switched ON. Use these to see whether CCI, Stoch RSI, Volume, Bollinger, or Supertrend is actually selective.")
 v13_folds, v13_validation_curves = walk_forward(
     data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
