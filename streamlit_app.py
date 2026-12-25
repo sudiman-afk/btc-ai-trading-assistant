@@ -243,6 +243,20 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     }
 
 
+def signal_diagnostics(data, filters=None):
+    """Count raw V9 entry setups and setups accepted by the selected V13 filters."""
+    base_count = 0
+    filtered_count = 0
+    for i in range(1, len(data)):
+        prev = data.iloc[i - 1]
+        base = prev["EMA20"] > prev["EMA50"] and prev["Close"] > prev["EMA20"] and prev["ATR"] > 0
+        if base:
+            base_count += 1
+            if entry_signal(prev, "V13 Indicator Switchboard", filters):
+                filtered_count += 1
+    return base_count, filtered_count
+
+
 def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
                  daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
                  strategy="V9 Trend + Smart Risk", filters=None):
@@ -266,12 +280,20 @@ def walk_forward(data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
         val_result = backtest(
             validation, strategy, initial_cash, risk_pct, rr, fee_pct,
             atr_mult, daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days, filters)
+        train_base_signals, train_filtered_signals = signal_diagnostics(train, filters)
+        # Skip the first validation candle because it is the training boundary candle.
+        val_for_diagnostics = validation.iloc[1:].copy()
+        val_base_signals, val_filtered_signals = signal_diagnostics(val_for_diagnostics, filters)
         rows.append({
             "Fold": f"Fold {fold_no}",
             "Training period": f"{train.index[0].date()} to {train.index[-1].date()}",
             "Training return (%)": train_result["Return (%)"],
+            "Training base signals": train_base_signals,
+            "Training filtered signals": train_filtered_signals,
             "Validation period": f"{validation.index[1].date()} to {validation.index[-1].date()}",
             "Validation return (%)": val_result["Return (%)"],
+            "Validation base signals": val_base_signals,
+            "Validation filtered signals": val_filtered_signals,
             "Validation max DD (%)": val_result["Max drawdown (%)"],
             "Validation profit factor": val_result["Profit factor"],
             "Validation trades": val_result["Closed trades"],
@@ -366,7 +388,7 @@ st.dataframe(summary.style.format({
     "Max drawdown (%)": "{:.2f}%", "Profit factor": "{:.2f}"
 }), use_container_width=True)
 
-st.subheader("V12 walk-forward validation — V9 benchmark")
+st.subheader("Walk-forward validation — V9 benchmark")
 st.write(
     "Each fold trains on an earlier expanding historical window and evaluates the "
     "same fixed V9 rules on the following unseen block. No parameters are tuned "
@@ -396,8 +418,10 @@ else:
         st.subheader("Validation equity curves")
         st.line_chart(pd.concat(validation_curves, axis=1), use_container_width=True)
 
-st.subheader("V13 walk-forward validation")
-st.write("The selected V13 indicator filters are tested on the same later unseen windows.")
+st.subheader("V13 walk-forward validation — selected filters")
+enabled_v13 = [name for name in ("Bollinger breakout", "Stochastic RSI", "Volume confirmation", "CCI confirmation", "Supertrend") if v13_filters.get(name)]
+st.write("Selected V13 filters: " + (", ".join(enabled_v13) if enabled_v13 else "None (V13 behaves like the V9 baseline)."))
+st.caption("Signal diagnostic columns show how many baseline trend setups pass the selected V13 filters. If filters are enabled, filtered signal counts should be no greater than baseline counts.")
 v13_folds, v13_validation_curves = walk_forward(
     data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
