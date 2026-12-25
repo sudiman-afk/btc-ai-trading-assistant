@@ -88,34 +88,44 @@ def add_indicators(df):
     return x.dropna().copy()
 
 
+def v13_filter_results(prev, filters=None):
+    """Return the result of each V13 filter from one shared, explicit definition."""
+    filters = filters or {}
+    conditions = {
+        "Bollinger breakout": lambda: float(prev["Close"]) > float(prev["BB_UPPER"]),
+        "Stochastic RSI": lambda: float(prev["STOCH_RSI"]) > float(filters.get("Stoch RSI minimum", 50)),
+        "Volume confirmation": lambda: float(prev["Volume"]) > float(prev["VOL_SMA20"]),
+        "CCI confirmation": lambda: float(prev["CCI"]) > float(filters.get("CCI minimum", 0)),
+        "Supertrend": lambda: float(prev["SUPERTREND_DIR"]) > 0,
+    }
+    results = {}
+    for key, condition in conditions.items():
+        if not filters.get(key, False):
+            continue
+        try:
+            value = condition()
+            results[key] = bool(pd.notna(value) and value)
+        except (TypeError, ValueError, KeyError, ZeroDivisionError):
+            results[key] = False
+    return results
+
+
 def entry_signal(prev, strategy, filters=None):
     trend = prev["EMA20"] > prev["EMA50"] and prev["Close"] > prev["EMA20"]
     if strategy == "V5 EMA 20/50 Trend":
-        return trend
+        return bool(trend)
     if strategy == "V6 EMA + RSI + MACD + ATR":
-        return trend and prev["RSI"] >= 50 and prev["MACDHist"] > 0
+        return bool(trend and prev["RSI"] >= 50 and prev["MACDHist"] > 0)
     if strategy == "V8 Smart Risk Controls":
-        return trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0
+        return bool(trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0)
 
-    base = trend and prev["ATR"] > 0
-    if strategy != "V13 Indicator Switchboard" or not filters:
+    base = bool(trend and prev["ATR"] > 0)
+    if strategy != "V13 Indicator Switchboard":
         return base
 
-    checks = []
-    if filters.get("Bollinger breakout", False):
-        # Require a close above the upper Bollinger Band (20-period, 2 std dev).
-        checks.append(prev["Close"] > prev["BB_UPPER"])
-    if filters.get("Stochastic RSI", False):
-        checks.append(prev["STOCH_RSI"] > filters.get("Stoch RSI minimum", 50))
-    if filters.get("Volume confirmation", False):
-        checks.append(prev["Volume"] > prev["VOL_SMA20"])
-    if filters.get("CCI confirmation", False):
-        checks.append(prev["CCI"] > filters.get("CCI minimum", 0))
-    if filters.get("Supertrend", False):
-        checks.append(prev["SUPERTREND_DIR"] > 0)
-
-    # Only enabled filters are required; with none selected V13 equals V9.
-    return base and all(checks)
+    # No enabled filters means V13 intentionally equals the V9 baseline.
+    active_results = v13_filter_results(prev, filters)
+    return bool(base and all(active_results.values()))
 
 
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
@@ -258,27 +268,37 @@ def signal_diagnostics(data, filters=None):
 
 
 def per_filter_diagnostics(data, filters=None):
-    """For each baseline trend candidate, count individual indicator pass/fail results."""
+    """Count individual filter pass/fail results among baseline trend candidates."""
     filters = filters or {}
     names = {
-        "Bollinger": ("Bollinger breakout", lambda row: row["Close"] > row["BB_UPPER"]),
-        "Stoch RSI": ("Stochastic RSI", lambda row: row["STOCH_RSI"] > filters.get("Stoch RSI minimum", 50)),
-        "Volume": ("Volume confirmation", lambda row: row["Volume"] > row["VOL_SMA20"]),
-        "CCI": ("CCI confirmation", lambda row: row["CCI"] > filters.get("CCI minimum", 0)),
-        "Supertrend": ("Supertrend", lambda row: row["SUPERTREND_DIR"] > 0),
+        "Bollinger": "Bollinger breakout",
+        "Stoch RSI": "Stochastic RSI",
+        "Volume": "Volume confirmation",
+        "CCI": "CCI confirmation",
+        "Supertrend": "Supertrend",
     }
     counts = {label: {"Pass": 0, "Fail": 0} for label in names}
     candidates = 0
     for i in range(1, len(data)):
         row = data.iloc[i - 1]
-        base = row["EMA20"] > row["EMA50"] and row["Close"] > row["EMA20"] and row["ATR"] > 0
+        base = bool(row["EMA20"] > row["EMA50"] and row["Close"] > row["EMA20"] and row["ATR"] > 0)
         if not base:
             continue
         candidates += 1
-        for label, (filter_key, condition) in names.items():
+
+        # Evaluate every indicator for transparent diagnostics, including OFF filters.
+        all_filters = {
+            "Bollinger breakout": lambda: float(row["Close"]) > float(row["BB_UPPER"]),
+            "Stochastic RSI": lambda: float(row["STOCH_RSI"]) > float(filters.get("Stoch RSI minimum", 50)),
+            "Volume confirmation": lambda: float(row["Volume"]) > float(row["VOL_SMA20"]),
+            "CCI confirmation": lambda: float(row["CCI"]) > float(filters.get("CCI minimum", 0)),
+            "Supertrend": lambda: float(row["SUPERTREND_DIR"]) > 0,
+        }
+        for label, filter_key in names.items():
             try:
-                passed = bool(condition(row))
-            except (TypeError, ValueError, KeyError):
+                result = all_filters[filter_key]()
+                passed = bool(pd.notna(result) and result)
+            except (TypeError, ValueError, KeyError, ZeroDivisionError):
                 passed = False
             counts[label]["Pass" if passed else "Fail"] += 1
     return candidates, counts
@@ -458,6 +478,7 @@ st.subheader("V13 walk-forward validation — selected filters")
 enabled_v13 = [name for name in ("Bollinger breakout", "Stochastic RSI", "Volume confirmation", "CCI confirmation", "Supertrend") if v13_filters.get(name)]
 st.write("Selected V13 filters: " + (", ".join(enabled_v13) if enabled_v13 else "None (V13 behaves like the V9 baseline)."))
 st.caption("Signal diagnostic columns show how many baseline trend setups pass the selected V13 filters. If filters are enabled, filtered signal counts should be no greater than baseline counts.")
+st.caption("V13 entries use the same shared filter evaluator as the diagnostic pass/fail counts. Missing or invalid indicator values fail an enabled filter.")
 st.caption("Per-filter Pass/Fail columns count each indicator separately among baseline trend candidates, regardless of whether that filter is switched ON. Use these to see whether CCI, Stoch RSI, Volume, Bollinger, or Supertrend is actually selective.")
 v13_folds, v13_validation_curves = walk_forward(
     data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
