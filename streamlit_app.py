@@ -131,6 +131,12 @@ def entry_signal(prev, strategy, filters=None):
 
 def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
              daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days, filters=None):
+    """Backtest with fee-aware sizing and conservative bar-based risk shutdowns.
+
+    OHLC daily candles cannot reveal exact intrabar order/fill. If a daily or
+    account drawdown guard is breached while a position is open, the simulation
+    liquidates at that candle's close and blocks subsequent entries as specified.
+    """
     cash = float(initial_cash)
     position = None
     trade_records = []
@@ -141,100 +147,137 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     loss_streak = 0
     cooldown_until = None
     stopped_for_drawdown = False
+    daily_stopped_day = None
+    daily_shutdowns = 0
+    drawdown_shutdowns = 0
+    cooldown_triggers = 0
     smart_risk = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk", "V16 Indicator Switchboard")
+    fee_rate = max(float(fee_pct), 0.0) / 100.0
+
+    def close_position(exit_price, date, exit_reason):
+        nonlocal cash, position, loss_streak, cooldown_until, cooldown_triggers
+        qty = position["qty"]
+        exit_fee = exit_price * qty * fee_rate
+        cash += exit_price * qty - exit_fee
+        net_pnl = ((exit_price - position["entry"]) * qty
+                   - position["entry_fee"] - exit_fee)
+        trade_records.append({
+            "Date": date, "Entry date": position["entry_date"],
+            "Entry price": position["entry"], "Exit price": exit_price,
+            "Quantity (BTC)": qty, "Net P/L (USD)": net_pnl,
+            "Outcome": "Win" if net_pnl > 0 else "Loss",
+            "Exit reason": exit_reason
+        })
+        loss_streak = 0 if net_pnl > 0 else loss_streak + 1
+        if smart_risk and loss_streak >= loss_streak_limit:
+            # A 1-day cooldown blocks the next calendar day after the loss day.
+            cooldown_until = pd.Timestamp(date).normalize() + pd.Timedelta(days=int(cooldown_days) + 1)
+            cooldown_triggers += 1
+        position = None
+        return net_pnl
 
     for i in range(1, len(data)):
         date = data.index[i]
         bar = data.iloc[i]
         prev = data.iloc[i-1]
-        day = pd.Timestamp(date).date()
-        equity_before = cash if position is None else cash + position["qty"] * float(prev["Close"])
+        day_ts = pd.Timestamp(date).normalize()
+        day = day_ts.date()
+        exited_this_bar = False
+
+        # Reset daily loss reference from prior-bar equity at the start of each day.
+        prior_close_equity = cash if position is None else cash + position["qty"] * float(prev["Close"])
         if day != current_day:
             current_day = day
-            daily_start_equity = equity_before
+            daily_start_equity = prior_close_equity
+            daily_stopped_day = None
 
+        # Process protective stop / target. For gaps, use open when it is worse
+        # than the stop (or better than target). If both are touched, stop wins.
         if position is not None:
-            stop_hit = float(bar["Low"]) <= position["stop"]
-            target_hit = float(bar["High"]) >= position["target"]
-            exit_price = None
-            exit_reason = None
-            # Conservative daily-bar assumption if both levels trade in one candle.
+            open_price = float(bar["Open"])
+            low_price = float(bar["Low"])
+            high_price = float(bar["High"])
+            stop_price = float(position["stop"])
+            target_price = float(position["target"])
+            stop_hit = low_price <= stop_price
+            target_hit = high_price >= target_price
             if stop_hit:
-                exit_price, exit_reason = position["stop"], "Stop loss"
+                exit_price = min(open_price, stop_price) if open_price < stop_price else stop_price
+                close_position(exit_price, date, "Stop loss (gap-aware)")
+                exited_this_bar = True
             elif target_hit:
-                exit_price, exit_reason = position["target"], "Take profit"
-            if exit_price is not None:
-                qty = position["qty"]
-                exit_fee = exit_price * qty * fee_pct / 100
-                cash += exit_price * qty - exit_fee
-                net_pnl = ((exit_price - position["entry"]) * qty
-                           - position["entry_fee"] - exit_fee)
-                trade_records.append({
-                    "Date": date, "Entry date": position["entry_date"],
-                    "Entry price": position["entry"], "Exit price": exit_price,
-                    "Quantity (BTC)": qty, "Net P/L (USD)": net_pnl,
-                    "Outcome": "Win" if net_pnl > 0 else "Loss",
-                    "Exit reason": exit_reason
-                })
-                loss_streak = 0 if net_pnl > 0 else loss_streak + 1
-                if smart_risk and loss_streak >= loss_streak_limit:
-                    cooldown_until = pd.Timestamp(date) + pd.Timedelta(days=cooldown_days)
-                position = None
+                exit_price = max(open_price, target_price) if open_price > target_price else target_price
+                close_position(exit_price, date, "Take profit (gap-aware)")
+                exited_this_bar = True
 
+        # Mark equity on current candle close and evaluate account-level guards.
         equity = cash if position is None else cash + position["qty"] * float(bar["Close"])
         peak_equity = max(peak_equity, equity)
-        drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0
-        daily_change_pct = (equity / daily_start_equity - 1) * 100 if daily_start_equity else 0
-        if smart_risk and drawdown_pct <= -drawdown_limit:
-            stopped_for_drawdown = True
-        cooldown_active = cooldown_until is not None and pd.Timestamp(date) <= cooldown_until
-        allowed = (not smart_risk or
-                   (not stopped_for_drawdown and daily_change_pct > -daily_loss_limit
-                    and not cooldown_active))
+        drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0.0
+        daily_change_pct = (equity / daily_start_equity - 1) * 100 if daily_start_equity else 0.0
 
-        # Use the previous completed candle; enter at current day's open.
-        if position is None and allowed and entry_signal(prev, strategy, filters):
+        if smart_risk and drawdown_pct <= -float(drawdown_limit) and not stopped_for_drawdown:
+            stopped_for_drawdown = True
+            drawdown_shutdowns += 1
+            if position is not None:
+                close_position(float(bar["Close"]), date, "Drawdown shutdown (bar close)")
+                exited_this_bar = True
+                equity = cash
+                peak_equity = max(peak_equity, equity)
+                drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0.0
+
+        if smart_risk and daily_change_pct <= -float(daily_loss_limit) and daily_stopped_day != day:
+            daily_stopped_day = day
+            daily_shutdowns += 1
+            if position is not None:
+                close_position(float(bar["Close"]), date, "Daily loss shutdown (bar close)")
+                exited_this_bar = True
+                equity = cash
+                peak_equity = max(peak_equity, equity)
+                drawdown_pct = (equity / peak_equity - 1) * 100 if peak_equity else 0.0
+
+        cooldown_active = cooldown_until is not None and day_ts < cooldown_until
+        daily_limit_active = daily_stopped_day == day
+        allowed = (not smart_risk or
+                   (not stopped_for_drawdown and daily_change_pct > -float(daily_loss_limit)
+                    and not daily_limit_active and not cooldown_active))
+
+        # Entry signal is based only on previous completed candle. Prevent re-entry
+        # on the same bar an exit or forced shutdown occurred.
+        if position is None and allowed and not exited_this_bar and entry_signal(prev, strategy, filters):
             entry = float(bar["Open"])
             atr = float(prev["ATR"])
-            stop_distance = max(atr * atr_mult, entry * 0.005)
+            stop_distance = max(atr * float(atr_mult), entry * 0.005)
             stop = entry - stop_distance
-            target = entry + stop_distance * rr
-            effective_risk = risk_pct
+            target = entry + stop_distance * float(rr)
+            effective_risk = float(risk_pct)
             if strategy in ("V9 Trend + Smart Risk", "V16 Indicator Switchboard"):
                 if drawdown_pct <= -6:
                     effective_risk *= 0.25
                 elif drawdown_pct <= -3:
                     effective_risk *= 0.50
-            risk_budget = max(equity, 0) * effective_risk / 100
-            qty_risk = risk_budget / stop_distance if stop_distance > 0 else 0
-            qty_cash = cash / (entry * (1 + fee_pct/100)) if entry > 0 else 0
+            risk_budget = max(equity, 0.0) * effective_risk / 100.0
+            # Include estimated entry + stop exit fees in risk budget.
+            per_unit_risk = stop_distance + entry * fee_rate + stop * fee_rate
+            qty_risk = risk_budget / per_unit_risk if per_unit_risk > 0 else 0.0
+            # Respect cash balance, including entry fee.
+            qty_cash = cash / (entry * (1.0 + fee_rate)) if entry > 0 else 0.0
             qty = min(qty_risk, qty_cash)
             if qty > 0:
-                entry_fee = entry * qty * fee_pct / 100
+                entry_fee = entry * qty * fee_rate
                 cash -= entry * qty + entry_fee
                 position = {"qty": qty, "entry": entry, "entry_date": date,
                             "stop": stop, "target": target, "entry_fee": entry_fee}
 
         equity = cash + position["qty"] * float(bar["Close"]) if position else cash
         peak_equity = max(peak_equity, equity)
-        dd = (equity / peak_equity - 1) * 100 if peak_equity else 0
+        dd = (equity / peak_equity - 1) * 100 if peak_equity else 0.0
         equity_records.append({"Date": date, "Equity": equity, "Drawdown (%)": dd})
 
+    # Close any remaining position at final close; fees are applied.
     if position is not None:
         last_date = data.index[-1]
-        exit_price = float(data.iloc[-1]["Close"])
-        qty = position["qty"]
-        exit_fee = exit_price * qty * fee_pct / 100
-        cash += exit_price * qty - exit_fee
-        net_pnl = ((exit_price - position["entry"]) * qty
-                   - position["entry_fee"] - exit_fee)
-        trade_records.append({
-            "Date": last_date, "Entry date": position["entry_date"],
-            "Entry price": position["entry"], "Exit price": exit_price,
-            "Quantity (BTC)": qty, "Net P/L (USD)": net_pnl,
-            "Outcome": "Win" if net_pnl > 0 else "Loss",
-            "Exit reason": "End of test"
-        })
+        close_position(float(data.iloc[-1]["Close"]), last_date, "End of test")
 
     trades = pd.DataFrame(trade_records)
     curve = pd.DataFrame(equity_records)
@@ -247,10 +290,12 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     max_dd = float(curve["Drawdown (%)"].min()) if not curve.empty else 0.0
     return {
         "Final balance": float(cash), "Net P/L": float(cash-initial_cash),
-        "Return (%)": (float(cash)/initial_cash-1)*100 if initial_cash else 0,
-        "Closed trades": n, "Win rate (%)": wins/n*100 if n else 0,
+        "Return (%)": (float(cash)/initial_cash-1)*100 if initial_cash else 0.0,
+        "Closed trades": n, "Win rate (%)": wins/n*100 if n else 0.0,
         "Max drawdown (%)": max_dd, "Profit factor": pf,
-        "Wins": wins, "Losses": losses, "trades": trades, "equity": curve
+        "Wins": wins, "Losses": losses, "Daily loss shutdowns": daily_shutdowns,
+        "Drawdown shutdowns": drawdown_shutdowns, "Cooldown triggers": cooldown_triggers,
+        "trades": trades, "equity": curve
     }
 
 
