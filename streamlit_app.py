@@ -283,27 +283,154 @@ with st.sidebar:
              [("RSI",True),("MACD",True),("CCI",False),("Bollinger",False),("Stoch RSI",False),("Volume",False),("Supertrend",False)]}
     run=st.button("Run backtest",type="primary")
 
+# ---------------------------------------------------------
+# RUN BACKTEST AND STORE RESULTS
+# ---------------------------------------------------------
+
 if run:
-    raw=load_data(symbol,period)
+    raw = load_data(symbol, period)
+
     if raw.empty:
-        st.error("No market data returned. Check ticker/history and try again.")
+        st.error(
+            "No market data returned. Check ticker/history and try again."
+        )
     else:
-        data=add_indicators(raw)
-        params=dict(initial=initial,risk_pct=risk_pct,fee_pct=fee_pct,stop_atr=stop_atr,target_r=target_r,
-                    daily_loss_pct=daily_loss_pct,max_dd_pct=max_dd_pct,loss_streak_limit=loss_streak_limit,
-                    cooldown_days=cooldown_days,strategy=strategy,filters=filters)
-        stats,trades,curve=backtest(data,**params)
-        st.subheader("Performance")
-        cols=st.columns(4)
-        for col,key in zip(cols,["Final balance","Return (%)","Max drawdown (%)","Profit factor"]):
-            col.metric(key, f"{stats.get(key,0):.2f}")
-        st.dataframe(pd.DataFrame([stats]),use_container_width=True)
-        st.subheader("Equity curve")
-        if not curve.empty:
-            st.line_chart(curve.set_index("Date")["Equity"])
-        st.subheader("Closed trades")
-        st.dataframe(trades,use_container_width=True)
-        st.download_button("Download trades CSV",trades.to_csv(index=False),"trades.csv","text/csv")
+        data = add_indicators(raw)
+
+        params = dict(
+            initial=initial,
+            risk_pct=risk_pct,
+            fee_pct=fee_pct,
+            stop_atr=stop_atr,
+            target_r=target_r,
+            daily_loss_pct=daily_loss_pct,
+            max_dd_pct=max_dd_pct,
+            loss_streak_limit=loss_streak_limit,
+            cooldown_days=cooldown_days,
+            strategy=strategy,
+            filters=filters
+        )
+
+        stats, trades, curve = backtest(data, **params)
+
+        # Store results so they remain available after Streamlit reruns.
+        st.session_state["audit_result"] = {
+            "data": data,
+            "params": params,
+            "stats": stats,
+            "trades": trades,
+            "curve": curve
+        }
+
+        # Clear old validation results when a new backtest is run.
+        st.session_state.pop("wf_result", None)
+
+
+# ---------------------------------------------------------
+# DISPLAY STORED BACKTEST RESULTS
+# ---------------------------------------------------------
+
+if "audit_result" in st.session_state:
+
+    result = st.session_state["audit_result"]
+
+    stats = result["stats"]
+    trades = result["trades"]
+    curve = result["curve"]
+    data = result["data"]
+    params = result["params"]
+
+    st.subheader("Performance")
+
+    cols = st.columns(4)
+
+    for col, key in zip(
+        cols,
+        [
+            "Final balance",
+            "Return (%)",
+            "Max drawdown (%)",
+            "Profit factor"
+        ]
+    ):
+        col.metric(key, f"{stats.get(key, 0):.2f}")
+
+    st.dataframe(
+        pd.DataFrame([stats]),
+        use_container_width=True
+    )
+
+    st.subheader("Equity curve")
+
+    if not curve.empty:
+        st.line_chart(curve.set_index("Date")["Equity"])
+
+    st.subheader("Closed trades")
+
+    st.dataframe(trades, use_container_width=True)
+
+    st.download_button(
+        "Download trades CSV",
+        trades.to_csv(index=False),
+        "trades.csv",
+        "text/csv"
+    )
+
+    # -----------------------------------------------------
+    # WALK-FORWARD VALIDATION
+    # This section now remains visible after button clicks.
+    # -----------------------------------------------------
+
+    st.subheader("Walk-forward validation")
+
+    folds = st.slider(
+        "Validation folds",
+        min_value=3,
+        max_value=8,
+        value=5,
+        key="wf_folds"
+    )
+
+    if st.button("Run walk-forward", key="run_walk_forward"):
+
+        with st.spinner("Running walk-forward validation..."):
+
+            wf = walk_forward(
+                data,
+                folds=folds,
+                **params
+            )
+
+            st.session_state["wf_result"] = wf
+
+    # Display validation results persistently.
+    if "wf_result" in st.session_state:
+
+        wf = st.session_state["wf_result"]
+
+        st.markdown("### Walk-forward results")
+
+        st.dataframe(
+            wf,
+            use_container_width=True
+        )
+
+        st.download_button(
+            "Download walk-forward CSV",
+            wf.to_csv(index=False),
+            "walk_forward.csv",
+            "text/csv",
+            key="download_walk_forward"
+        )
+
+    st.warning(
+        "Risk controls are evaluated at daily candle close. "
+        "This is a historical simulation, not a live execution system. "
+        "Test on paper/demo before risking funds."
+    )
+
+else:
+    st.info("Set parameters in the sidebar, then click Run backtest.")
         st.subheader("Walk-forward validation")
         folds=st.slider("Validation folds",3,8,5)
         if st.button("Run walk-forward"):
