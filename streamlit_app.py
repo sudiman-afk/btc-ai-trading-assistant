@@ -2,13 +2,14 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
+import hashlib
 
 st.set_page_config(page_title="BTC AI Trading Assistant V16", page_icon="₿", layout="wide")
 st.title("₿ BTC AI Trading Assistant — V16")
 st.caption("V9 strategy benchmark + walk-forward validation • Demo only • No live orders")
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=None)
 def load_data(period):
     df = yf.download("BTC-USD", period=period, interval="1d",
                      auto_adjust=True, progress=False)
@@ -381,14 +382,20 @@ with st.sidebar:
     st.subheader("V16 indicator switchboard")
     st.caption("Enable one filter at a time initially, then test combinations.")
     v16_filters = {
-        "Bollinger breakout": st.checkbox("Bollinger confirmation", value=False),
-        "Stochastic RSI": st.checkbox("Stochastic RSI confirmation", value=False),
-        "Volume confirmation": st.checkbox("Volume confirmation", value=False),
-        "CCI confirmation": st.checkbox("CCI confirmation", value=True),
-        "Supertrend": st.checkbox("Supertrend confirmation", value=False),
+        "Bollinger breakout": st.checkbox("Bollinger confirmation", value=False, key="v16_bollinger_enabled"),
+        "Stochastic RSI": st.checkbox("Stochastic RSI confirmation", value=False, key="v16_stoch_rsi_enabled"),
+        "Volume confirmation": st.checkbox("Volume confirmation", value=False, key="v16_volume_enabled"),
+        "CCI confirmation": st.checkbox("CCI confirmation", value=False, key="v16_cci_enabled"),
+        "Supertrend": st.checkbox("Supertrend confirmation", value=False, key="v16_supertrend_enabled"),
         "Stoch RSI minimum": st.slider("Stoch RSI minimum", 20, 80, 50),
         "CCI minimum": st.slider("CCI minimum", -100, 100, 0, 10)
     }
+
+# Historical candle snapshot stays cached for repeatable backtests.
+# Refresh manually when the user wants newly available market data.
+if st.sidebar.button("Refresh BTC historical data"):
+    st.cache_data.clear()
+    st.rerun()
 
 raw = load_data(period)
 if raw.empty:
@@ -396,6 +403,15 @@ if raw.empty:
     st.stop()
 
 data = add_indicators(raw)
+
+# Visible snapshot diagnostics: compare these between repeated backtest runs.
+snapshot_hash = hashlib.sha256(
+    pd.util.hash_pandas_object(raw, index=True).values.tobytes()
+).hexdigest()[:12]
+st.caption(
+    f"Data snapshot: {raw.index[0].date()} → {raw.index[-1].date()} "
+    f"• {len(raw)} daily candles • SHA-256 fingerprint: {snapshot_hash}"
+)
 if len(data) < 180:
     st.error("Not enough historical candles for walk-forward testing. Select a longer period.")
     st.stop()
