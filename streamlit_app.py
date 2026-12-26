@@ -3,8 +3,8 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 
-st.set_page_config(page_title="BTC AI Trading Assistant V13", page_icon="₿", layout="wide")
-st.title("₿ BTC AI Trading Assistant — V13")
+st.set_page_config(page_title="BTC AI Trading Assistant V16", page_icon="₿", layout="wide")
+st.title("₿ BTC AI Trading Assistant — V16")
 st.caption("V9 strategy benchmark + walk-forward validation • Demo only • No live orders")
 
 
@@ -41,7 +41,7 @@ def add_indicators(df):
                     (x["Low"]-prev_close).abs()], axis=1).max(axis=1)
     x["ATR"] = tr.rolling(14, min_periods=14).mean()
 
-    # Optional V13 confirmation indicators.
+    # Optional V16 confirmation indicators.
     x["BB_MID"] = x["Close"].rolling(20).mean()
     bb_std = x["Close"].rolling(20).std()
     x["BB_UPPER"] = x["BB_MID"] + 2 * bb_std
@@ -88,8 +88,8 @@ def add_indicators(df):
     return x.dropna().copy()
 
 
-def v13_filter_results(prev, filters=None):
-    """Return the result of each V13 filter from one shared, explicit definition."""
+def v16_filter_results(prev, filters=None):
+    """Return the result of each V16 filter from one shared, explicit definition."""
     filters = filters or {}
     conditions = {
         "Bollinger breakout": lambda: float(prev["Close"]) > float(prev["BB_UPPER"]),
@@ -120,11 +120,11 @@ def entry_signal(prev, strategy, filters=None):
         return bool(trend and prev["RSI"] >= 52 and prev["MACDHist"] > 0 and prev["ATR"] > 0)
 
     base = bool(trend and prev["ATR"] > 0)
-    if strategy != "V13 Indicator Switchboard":
+    if strategy != "V16 Indicator Switchboard":
         return base
 
-    # No enabled filters means V13 intentionally equals the V9 baseline.
-    active_results = v13_filter_results(prev, filters)
+    # No enabled filters means V16 intentionally equals the V9 baseline.
+    active_results = v16_filter_results(prev, filters)
     return bool(base and all(active_results.values()))
 
 
@@ -140,7 +140,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     loss_streak = 0
     cooldown_until = None
     stopped_for_drawdown = False
-    smart_risk = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk", "V13 Indicator Switchboard")
+    smart_risk = strategy in ("V8 Smart Risk Controls", "V9 Trend + Smart Risk", "V16 Indicator Switchboard")
 
     for i in range(1, len(data)):
         date = data.index[i]
@@ -199,7 +199,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
             stop = entry - stop_distance
             target = entry + stop_distance * rr
             effective_risk = risk_pct
-            if strategy in ("V9 Trend + Smart Risk", "V13 Indicator Switchboard"):
+            if strategy in ("V9 Trend + Smart Risk", "V16 Indicator Switchboard"):
                 if drawdown_pct <= -6:
                     effective_risk *= 0.25
                 elif drawdown_pct <= -3:
@@ -254,7 +254,7 @@ def backtest(data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
 
 
 def signal_diagnostics(data, filters=None):
-    """Count raw V9 entry setups and setups accepted by the selected V13 filters."""
+    """Count raw V9 entry setups and setups accepted by the selected V16 filters."""
     base_count = 0
     filtered_count = 0
     for i in range(1, len(data)):
@@ -262,7 +262,7 @@ def signal_diagnostics(data, filters=None):
         base = prev["EMA20"] > prev["EMA50"] and prev["Close"] > prev["EMA20"] and prev["ATR"] > 0
         if base:
             base_count += 1
-            if entry_signal(prev, "V13 Indicator Switchboard", filters):
+            if entry_signal(prev, "V16 Indicator Switchboard", filters):
                 filtered_count += 1
     return base_count, filtered_count
 
@@ -378,9 +378,9 @@ with st.sidebar:
     drawdown_limit = st.slider("Drawdown shutdown (%)", 5.0, 40.0, 15.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 2, 6, 3)
     cooldown_days = st.slider("Cooldown days", 1, 10, 3)
-    st.subheader("V13 indicator switchboard")
+    st.subheader("V16 indicator switchboard")
     st.caption("Enable one filter at a time initially, then test combinations.")
-    v13_filters = {
+    v16_filters = {
         "Bollinger breakout": st.checkbox("Bollinger confirmation", value=False),
         "Stochastic RSI": st.checkbox("Stochastic RSI confirmation", value=False),
         "Volume confirmation": st.checkbox("Volume confirmation", value=False),
@@ -414,22 +414,22 @@ elif latest["EMA20"] < latest["EMA50"]:
     signal = "SELL / AVOID LONG"
 st.subheader("🤖 V9 benchmark signal")
 st.info(f"**{signal}** — based on the latest completed daily candle. No orders are placed.")
-v13_latest_signal = entry_signal(latest, "V13 Indicator Switchboard", v13_filters)
-st.caption(f"V13 selected-filter signal: {'BUY filter met' if v13_latest_signal else 'HOLD / filters not met'}")
+v16_latest_signal = entry_signal(latest, "V16 Indicator Switchboard", v16_filters)
+st.caption(f"V16 selected-filter signal: {'BUY filter met' if v16_latest_signal else 'HOLD / filters not met'}")
 
 strategies = [
     "V5 EMA 20/50 Trend",
     "V6 EMA + RSI + MACD + ATR",
     "V8 Smart Risk Controls",
     "V9 Trend + Smart Risk",
-    "V13 Indicator Switchboard"
+    "V16 Indicator Switchboard"
 ]
 results = {}
 for strategy in strategies:
     results[strategy] = backtest(
         data, strategy, initial_cash, risk_pct, rr, fee_pct, atr_mult,
         daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
-        v13_filters if strategy == "V13 Indicator Switchboard" else None)
+        v16_filters if strategy == "V16 Indicator Switchboard" else None)
 
 st.subheader("Strategy comparison")
 summary = pd.DataFrame(
@@ -474,29 +474,29 @@ else:
         st.subheader("Validation equity curves")
         st.line_chart(pd.concat(validation_curves, axis=1), use_container_width=True)
 
-st.subheader("V13 walk-forward validation — selected filters")
-enabled_v13 = [name for name in ("Bollinger breakout", "Stochastic RSI", "Volume confirmation", "CCI confirmation", "Supertrend") if v13_filters.get(name)]
-st.write("Selected V13 filters: " + (", ".join(enabled_v13) if enabled_v13 else "None (V13 behaves like the V9 baseline)."))
-st.caption("Signal diagnostic columns show how many baseline trend setups pass the selected V13 filters. If filters are enabled, filtered signal counts should be no greater than baseline counts.")
-st.caption("V13 entries use the same shared filter evaluator as the diagnostic pass/fail counts. Missing or invalid indicator values fail an enabled filter.")
+st.subheader("V16 walk-forward validation — selected filters")
+enabled_v16 = [name for name in ("Bollinger breakout", "Stochastic RSI", "Volume confirmation", "CCI confirmation", "Supertrend") if v16_filters.get(name)]
+st.write("Selected V16 filters: " + (", ".join(enabled_v16) if enabled_v16 else "None (V16 behaves like the V9 baseline)."))
+st.caption("Signal diagnostic columns show how many baseline trend setups pass the selected V16 filters. If filters are enabled, filtered signal counts should be no greater than baseline counts.")
+st.caption("V16 entries use the same shared filter evaluator as the diagnostic pass/fail counts. Missing or invalid indicator values fail an enabled filter.")
 st.caption("Per-filter Pass/Fail columns count each indicator separately among baseline trend candidates, regardless of whether that filter is switched ON. Use these to see whether CCI, Stoch RSI, Volume, Bollinger, or Supertrend is actually selective.")
-v13_folds, v13_validation_curves = walk_forward(
+v16_folds, v16_validation_curves = walk_forward(
     data, initial_cash, risk_pct, rr, fee_pct, atr_mult,
     daily_loss_limit, drawdown_limit, loss_streak_limit, cooldown_days,
-    strategy="V13 Indicator Switchboard", filters=v13_filters
+    strategy="V16 Indicator Switchboard", filters=v16_filters
 )
-if v13_folds.empty:
-    st.warning("Not enough data for V13 walk-forward windows.")
+if v16_folds.empty:
+    st.warning("Not enough data for V16 walk-forward windows.")
 else:
-    st.dataframe(v13_folds.style.format({
+    st.dataframe(v16_folds.style.format({
         "Training return (%)": "{:.2f}%",
         "Validation return (%)": "{:.2f}%",
         "Validation max DD (%)": "{:.2f}%",
         "Validation profit factor": "{:.2f}",
         "Validation win rate (%)": "{:.2f}%"
     }), use_container_width=True)
-    st.metric("V13 positive validation folds",
-              f"{int((v13_folds['Validation return (%)'] > 0).sum())} / {len(v13_folds)}")
+    st.metric("V16 positive validation folds",
+              f"{int((v16_folds['Validation return (%)'] > 0).sum())} / {len(v16_folds)}")
 
 st.subheader("V9 monthly performance")
 v9_trades = results["V9 Trend + Smart Risk"]["trades"]
