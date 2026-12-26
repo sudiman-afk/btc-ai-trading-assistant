@@ -94,7 +94,7 @@ def v16_filter_results(prev, filters=None):
     filters = filters or {}
     conditions = {
         "Bollinger breakout": lambda: float(prev["Close"]) > float(prev["BB_UPPER"]),
-        "Stochastic RSI": lambda: float(prev["STOCH_RSI"]) > float(filters.get("Stoch RSI minimum", 50)),
+        "Stochastic RSI": lambda: float(prev["STOCH_RSI"]) > float(filters.get("Stoch RSI minimum", 60)),
         "Volume confirmation": lambda: float(prev["Volume"]) > float(prev["VOL_SMA20"]),
         "CCI confirmation": lambda: float(prev["CCI"]) > float(filters.get("CCI minimum", 0)),
         "Supertrend": lambda: float(prev["SUPERTREND_DIR"]) > 0,
@@ -290,7 +290,7 @@ def per_filter_diagnostics(data, filters=None):
         # Evaluate every indicator for transparent diagnostics, including OFF filters.
         all_filters = {
             "Bollinger breakout": lambda: float(row["Close"]) > float(row["BB_UPPER"]),
-            "Stochastic RSI": lambda: float(row["STOCH_RSI"]) > float(filters.get("Stoch RSI minimum", 50)),
+            "Stochastic RSI": lambda: float(row["STOCH_RSI"]) > float(filters.get("Stoch RSI minimum", 60)),
             "Volume confirmation": lambda: float(row["Volume"]) > float(row["VOL_SMA20"]),
             "CCI confirmation": lambda: float(row["CCI"]) > float(filters.get("CCI minimum", 0)),
             "Supertrend": lambda: float(row["SUPERTREND_DIR"]) > 0,
@@ -387,7 +387,7 @@ with st.sidebar:
         "Volume confirmation": st.checkbox("Volume confirmation", value=False, key="v16_volume_enabled"),
         "CCI confirmation": st.checkbox("CCI confirmation", value=False, key="v16_cci_enabled"),
         "Supertrend": st.checkbox("Supertrend confirmation", value=False, key="v16_supertrend_enabled"),
-        "Stoch RSI minimum": st.slider("Stoch RSI minimum", 20, 80, 50),
+        "Stoch RSI minimum": st.slider("Stoch RSI minimum", 20, 80, 60),
         "CCI minimum": st.slider("CCI minimum", -100, 100, 0, 10)
     }
 
