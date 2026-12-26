@@ -384,7 +384,7 @@ with st.sidebar:
         "Bollinger breakout": st.checkbox("Bollinger confirmation", value=False),
         "Stochastic RSI": st.checkbox("Stochastic RSI confirmation", value=False),
         "Volume confirmation": st.checkbox("Volume confirmation", value=False),
-        "CCI confirmation": st.checkbox("CCI confirmation", value=False),
+        "CCI confirmation": st.checkbox("CCI confirmation", value=True),
         "Supertrend": st.checkbox("Supertrend confirmation", value=False),
         "Stoch RSI minimum": st.slider("Stoch RSI minimum", 20, 80, 50),
         "CCI minimum": st.slider("CCI minimum", -100, 100, 0, 10)
