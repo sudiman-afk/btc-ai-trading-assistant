@@ -1,7 +1,11 @@
-# BTC AI Trading Assistant V16 — Signal Diagnostics Edition
+# BTC AI Trading Assistant V16 — Signal Diagnostics Edition (MACD Momentum Filter)
 # Educational backtesting app. Daily candles cannot enforce intraday risk limits.
-# Fixed audit risk values: risk 0.5%, daily shutdown 2%, max DD 10%,
+# Fixed audit risk defaults: risk 0.5%, daily shutdown 2%, max DD 10%,
 # ATR stop 2.0, target reward:risk 2.0.
+#
+# Experiment: when V16 MACD filter is ON, require MACD histogram > 0
+# AND MACD histogram rising versus the previous candle.
+# Other V16 filter defaults are OFF to match the selected test configuration.
 
 import streamlit as st
 import pandas as pd
@@ -42,9 +46,7 @@ def add_indicators(df):
         alpha=1 / 14, min_periods=14, adjust=False
     ).mean()
 
-    # RSI edge handling:
-    # gain>0 and loss==0 => RSI 100; gain==0 and loss>0 => RSI 0;
-    # gain==0 and loss==0 => neutral RSI 50.
+    # RSI edge handling.
     rs = gain / loss.replace(0, np.nan)
     rsi = 100 - (100 / (1 + rs))
     rsi = rsi.mask((loss == 0) & (gain > 0), 100.0)
@@ -144,9 +146,8 @@ def add_indicators(df):
     return x
 
 
-def build_signal(row, strategy, filters):
-    # Current strategy remains LONG-only during signal-quality investigation.
-    # No short entries are introduced in this audit build.
+def build_signal(row, prev_row, strategy, filters):
+    # LONG-only while signal quality is being investigated.
     trend = row["EMA20"] > row["EMA50"]
     base = trend
 
@@ -164,7 +165,12 @@ def build_signal(row, strategy, filters):
         if filters.get("RSI"):
             base = base and row["RSI"] > 50
         if filters.get("MACD"):
-            base = base and row["MACDHist"] > 0
+            # New test: MACD histogram must be positive and rising.
+            base = (
+                base
+                and row["MACDHist"] > 0
+                and row["MACDHist"] > prev_row["MACDHist"]
+            )
         if filters.get("CCI"):
             base = base and row["CCI"] > 0
         if filters.get("Bollinger"):
@@ -200,6 +206,7 @@ def indicator_snapshot(row):
     )
     snapshot["Entry RSI Above 50"] = bool(row["RSI"] > 50) if pd.notna(row["RSI"]) else False
     snapshot["Entry MACD Histogram Positive"] = bool(row["MACDHist"] > 0) if pd.notna(row["MACDHist"]) else False
+    snapshot["Entry MACD Histogram Rising"] = False
     snapshot["Entry CCI Positive"] = bool(row["CCI"] > 0) if pd.notna(row["CCI"]) else False
     snapshot["Entry Close Above BB Mid"] = bool(row["Close"] > row["BBMid"]) if pd.notna(row["BBMid"]) else False
     snapshot["Entry Stoch K Above D"] = bool(row["StochRSIK"] > row["StochRSID"]) if pd.notna(row["StochRSIK"]) and pd.notna(row["StochRSID"]) else False
@@ -353,7 +360,7 @@ def backtest(
             and not daily_locked
             and not dd_locked
         )
-        signal = build_signal(row, strategy, filters)
+        signal = build_signal(row, prev, strategy, filters)
 
         if signal and qty == 0 and trading_allowed:
             if cooldown_active:
@@ -376,6 +383,11 @@ def backtest(
                     cash -= qty * entry * (1 + fee)
                     entry_date = date
                     entry_snapshot = indicator_snapshot(row)
+                    entry_snapshot["Entry MACD Histogram Rising"] = (
+                        bool(row["MACDHist"] > prev["MACDHist"])
+                        if pd.notna(row["MACDHist"]) and pd.notna(prev["MACDHist"])
+                        else False
+                    )
 
         curve.append({"Date": date, "Equity": mark_equity(float(row["Close"]))})
 
@@ -510,7 +522,7 @@ with st.sidebar:
     filters = {
         key: st.checkbox(key, value=default)
         for key, default in [
-            ("RSI", True),
+            ("RSI", False),
             ("MACD", True),
             ("CCI", False),
             ("Bollinger", False),
