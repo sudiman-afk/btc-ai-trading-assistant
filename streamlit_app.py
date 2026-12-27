@@ -1,5 +1,7 @@
-# BTC AI Trading Assistant V16 — Risk Management Audit Edition (Corrected)
+# BTC AI Trading Assistant V16 — Signal Diagnostics Edition
 # Educational backtesting app. Daily candles cannot enforce intraday risk limits.
+# Fixed audit risk values: risk 0.5%, daily shutdown 2%, max DD 10%,
+# ATR stop 2.0, target reward:risk 2.0.
 
 import streamlit as st
 import pandas as pd
@@ -8,9 +10,7 @@ import yfinance as yf
 
 st.set_page_config(page_title="BTC AI Trading Assistant V16", layout="wide")
 st.title("BTC AI Trading Assistant V16")
-st.caption(
-    "Risk-management audit build • Educational use only • Backtests are not guarantees"
-)
+st.caption("Risk-management audit build • Signal diagnostics • Educational use only")
 
 
 @st.cache_data(ttl=3600)
@@ -41,8 +41,16 @@ def add_indicators(df):
     loss = (-delta.clip(upper=0)).ewm(
         alpha=1 / 14, min_periods=14, adjust=False
     ).mean()
+
+    # RSI edge handling:
+    # gain>0 and loss==0 => RSI 100; gain==0 and loss>0 => RSI 0;
+    # gain==0 and loss==0 => neutral RSI 50.
     rs = gain / loss.replace(0, np.nan)
-    x["RSI"] = 100 - (100 / (1 + rs))
+    rsi = 100 - (100 / (1 + rs))
+    rsi = rsi.mask((loss == 0) & (gain > 0), 100.0)
+    rsi = rsi.mask((gain == 0) & (loss > 0), 0.0)
+    rsi = rsi.mask((gain == 0) & (loss == 0), 50.0)
+    x["RSI"] = rsi
 
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -67,15 +75,21 @@ def add_indicators(df):
     sd = close.rolling(20).std()
     x["BBUpper"] = x["BBMid"] + 2 * sd
     x["BBLower"] = x["BBMid"] - 2 * sd
+    x["BBPosition"] = (close - x["BBLower"]) / (
+        (x["BBUpper"] - x["BBLower"]).replace(0, np.nan)
+    )
 
     lo_rsi = x["RSI"].rolling(14).min()
     hi_rsi = x["RSI"].rolling(14).max()
-    stoch = 100 * (x["RSI"] - lo_rsi) / (hi_rsi - lo_rsi).replace(0, np.nan)
+    stoch = 100 * (x["RSI"] - lo_rsi) / (
+        (hi_rsi - lo_rsi).replace(0, np.nan)
+    )
     x["StochRSI"] = stoch
     x["StochRSIK"] = stoch.rolling(3).mean()
     x["StochRSID"] = x["StochRSIK"].rolling(3).mean()
 
     x["VolumeSMA"] = x["Volume"].rolling(20).mean()
+    x["VolumeRatio"] = x["Volume"] / x["VolumeSMA"].replace(0, np.nan)
 
     tp = (high + low + close) / 3
     mean_tp = tp.rolling(20).mean()
@@ -131,6 +145,8 @@ def add_indicators(df):
 
 
 def build_signal(row, strategy, filters):
+    # Current strategy remains LONG-only during signal-quality investigation.
+    # No short entries are introduced in this audit build.
     trend = row["EMA20"] > row["EMA50"]
     base = trend
 
@@ -163,16 +179,45 @@ def build_signal(row, strategy, filters):
     return bool(base)
 
 
+def indicator_snapshot(row):
+    fields = [
+        "Open", "High", "Low", "Close", "Volume",
+        "EMA20", "EMA50", "RSI", "MACD", "MACDSignal", "MACDHist",
+        "ATR", "BBMid", "BBUpper", "BBLower", "BBPosition",
+        "StochRSI", "StochRSIK", "StochRSID", "CCI",
+        "VolumeSMA", "VolumeRatio", "SupertrendDir"
+    ]
+    snapshot = {}
+    for field in fields:
+        value = row.get(field, np.nan)
+        try:
+            snapshot[f"Entry {field}"] = float(value) if pd.notna(value) else np.nan
+        except (TypeError, ValueError):
+            snapshot[f"Entry {field}"] = np.nan
+    snapshot["Entry Direction"] = "LONG"
+    snapshot["Entry EMA Trend"] = (
+        "Bullish" if row["EMA20"] > row["EMA50"] else "Bearish"
+    )
+    snapshot["Entry RSI Above 50"] = bool(row["RSI"] > 50) if pd.notna(row["RSI"]) else False
+    snapshot["Entry MACD Histogram Positive"] = bool(row["MACDHist"] > 0) if pd.notna(row["MACDHist"]) else False
+    snapshot["Entry CCI Positive"] = bool(row["CCI"] > 0) if pd.notna(row["CCI"]) else False
+    snapshot["Entry Close Above BB Mid"] = bool(row["Close"] > row["BBMid"]) if pd.notna(row["BBMid"]) else False
+    snapshot["Entry Stoch K Above D"] = bool(row["StochRSIK"] > row["StochRSID"]) if pd.notna(row["StochRSIK"]) and pd.notna(row["StochRSID"]) else False
+    snapshot["Entry Volume Above SMA"] = bool(row["Volume"] > row["VolumeSMA"]) if pd.notna(row["VolumeSMA"]) else False
+    snapshot["Entry Supertrend Bullish"] = bool(row["SupertrendDir"] == 1) if pd.notna(row["SupertrendDir"]) else False
+    return snapshot
+
+
 def backtest(
     data,
     initial=100.0,
-    risk_pct=1.0,
+    risk_pct=0.5,
     fee_pct=0.1,
     stop_atr=2.0,
     target_r=2.0,
-    daily_loss_pct=3.0,
-    max_dd_pct=15.0,
-    loss_streak_limit=3,
+    daily_loss_pct=2.0,
+    max_dd_pct=10.0,
+    loss_streak_limit=2,
     cooldown_days=3,
     strategy="V16 Indicator Switchboard",
     filters=None,
@@ -189,6 +234,7 @@ def backtest(
     qty = 0.0
     entry = stop = target = 0.0
     entry_date = None
+    entry_snapshot = {}
 
     trades = []
     curve = []
@@ -210,14 +256,14 @@ def backtest(
         return cash + qty * price
 
     def close_position(exit_price, date, reason):
-        nonlocal cash, qty, entry, stop, target, entry_date, loss_streak
+        nonlocal cash, qty, entry, stop, target, entry_date, loss_streak, entry_snapshot
         cash += qty * exit_price * (1 - fee)
         pnl = (
             (exit_price - entry) * qty
             - (entry * qty * fee)
             - (exit_price * qty * fee)
         )
-        trades.append({
+        trade_record = {
             "Entry Date": entry_date,
             "Exit Date": date,
             "Entry": entry,
@@ -226,11 +272,15 @@ def backtest(
             "PnL": pnl,
             "Return %": 100 * pnl / max(entry * qty, 1e-12),
             "Reason": reason
-        })
+        }
+        trade_record.update(entry_snapshot)
+        trades.append(trade_record)
+
         loss_streak = loss_streak + 1 if pnl < 0 else 0
         qty = 0.0
         entry = stop = target = 0.0
         entry_date = None
+        entry_snapshot = {}
 
     for i in range(1, len(d)):
         row = d.iloc[i]
@@ -238,7 +288,6 @@ def backtest(
         date = d.index[i]
         day = pd.Timestamp(date).normalize()
 
-        # Mark the daily opening equity from the previous candle close.
         if current_day != day:
             current_day = day
             day_start_equity = mark_equity(float(prev["Close"]))
@@ -272,7 +321,6 @@ def backtest(
             if day_start_equity else 0
         )
 
-        # Daily shutdown applies to account equity whether a position is open or flat.
         if not daily_locked and daily_pct <= -abs(daily_loss_pct):
             if qty > 0:
                 close_position(float(row["Close"]), date, "Daily loss shutdown")
@@ -284,7 +332,6 @@ def backtest(
             daily_locked = True
             daily_shutdowns += 1
 
-        # Max drawdown shutdown applies to total equity even when flat.
         if not dd_locked and dd_pct <= -abs(max_dd_pct):
             if qty > 0:
                 close_position(float(row["Close"]), date, "Drawdown shutdown")
@@ -319,7 +366,6 @@ def backtest(
                 target = entry + stop_distance * target_r
 
                 risk_cash = max(0.0, cash) * risk_pct / 100
-                # Include estimated entry and stop exit fees in unit risk.
                 per_unit_risk = stop_distance + entry * fee + stop * fee
                 qty = min(
                     risk_cash / max(per_unit_risk, 1e-12),
@@ -329,10 +375,10 @@ def backtest(
                 if qty > 0:
                     cash -= qty * entry * (1 + fee)
                     entry_date = date
+                    entry_snapshot = indicator_snapshot(row)
 
         curve.append({"Date": date, "Equity": mark_equity(float(row["Close"]))})
 
-    # Liquidate any remaining position at the final close.
     if qty > 0:
         final_date = d.index[-1]
         px = float(d.iloc[-1]["Close"])
@@ -346,7 +392,6 @@ def backtest(
     if c.empty:
         return {}, t, c
 
-    # For validation folds, only measure the equity curve from trade_start_date.
     if trade_start_date is not None:
         start_ts = pd.Timestamp(trade_start_date)
         c = c[c["Date"] >= start_ts].copy()
@@ -357,12 +402,6 @@ def backtest(
     peak = eq.cummax()
     maxdd = float((eq / peak - 1).min() * 100)
 
-    wins = int((t["PnL"] > 0).sum()) if not t.empty else 0
-    losses = int((t["PnL"] <= 0).sum()) if not t.empty else 0
-    gross_profit = float(t.loc[t["PnL"] > 0, "PnL"].sum()) if not t.empty else 0
-    gross_loss = abs(float(t.loc[t["PnL"] < 0, "PnL"].sum())) if not t.empty else 0
-
-    # For fold metrics, count only trades that exited on/after validation start.
     if trade_start_date is not None and not t.empty:
         t_metrics = t[pd.to_datetime(t["Exit Date"]) >= pd.Timestamp(trade_start_date)]
     else:
@@ -393,12 +432,7 @@ def backtest(
 
 
 def walk_forward(data, folds=5, **kwargs):
-    """
-    Sequential folds with a historical indicator warm-up.
-    Indicators are calculated once causally over the full chronological series.
-    Each fold uses prior rows to warm the backtest state, but trading and
-    reported performance start at the validation-window boundary.
-    """
+    """Sequential validation; prior rows supply causal indicator continuity."""
     rows = []
     n = len(data)
     warm = max(100, int(n * 0.5))
@@ -421,10 +455,7 @@ def walk_forward(data, folds=5, **kwargs):
             continue
 
         validation_start = data.index[start]
-        # Include prior candles for indicator continuity; suppress entries
-        # until validation_start and report only validation-period trades.
         fold_data = data.iloc[:end].copy()
-        fold_initial = kwargs.get("initial", 100.0)
         fold_kwargs = dict(kwargs)
         fold_kwargs["trade_start_date"] = validation_start
 
@@ -447,31 +478,19 @@ def walk_forward(data, folds=5, **kwargs):
     return pd.DataFrame(rows)
 
 
-# ---------------------------------------------------------
-# SIDEBAR CONTROLS
-# ---------------------------------------------------------
-
+# ---------------- SIDEBAR CONTROLS ----------------
 with st.sidebar:
     st.header("Data & controls")
-
     symbol = st.text_input("Ticker", "BTC-USD")
     period = st.selectbox("History", ["2y", "3y", "5y", "max"], index=2)
+    initial = st.number_input("Initial balance ($)", min_value=10.0, value=100.0, step=10.0)
 
-    initial = st.number_input(
-        "Initial balance ($)", min_value=10.0, value=100.0, step=10.0
-    )
     risk_pct = st.slider("Risk per trade (%)", 0.1, 3.0, 0.5, 0.1)
-    fee_pct = st.number_input(
-        "Fee per side (%)", min_value=0.0, value=0.1, step=0.01
-    )
+    fee_pct = st.number_input("Fee per side (%)", min_value=0.0, value=0.1, step=0.01)
     stop_atr = st.slider("Stop ATR multiplier", 0.5, 5.0, 2.0, 0.1)
     target_r = st.slider("Target reward:risk", 0.5, 5.0, 2.0, 0.1)
-    daily_loss_pct = st.slider(
-        "Daily loss shutdown (%)", 0.5, 10.0, 2.0, 0.5
-    )
-    max_dd_pct = st.slider(
-        "Max drawdown shutdown (%)", 2.0, 40.0, 10.0, 1.0
-    )
+    daily_loss_pct = st.slider("Daily loss shutdown (%)", 0.5, 10.0, 2.0, 0.5)
+    max_dd_pct = st.slider("Max drawdown shutdown (%)", 2.0, 40.0, 10.0, 1.0)
     loss_streak_limit = st.slider("Loss streak before cooldown", 1, 10, 2)
     cooldown_days = st.slider("Cooldown days", 1, 14, 3)
 
@@ -483,7 +502,8 @@ with st.sidebar:
             "V8 Smart Risk Controls",
             "V9 Trend + Smart Risk",
             "V16 Indicator Switchboard"
-        ]
+        ],
+        index=4
     )
 
     st.subheader("V16 filters")
@@ -499,22 +519,16 @@ with st.sidebar:
             ("Supertrend", False)
         ]
     }
-
     run_backtest_button = st.button("Run backtest", type="primary")
 
 
-# ---------------------------------------------------------
-# RUN BACKTEST — SAVE RESULT IN SESSION STATE
-# ---------------------------------------------------------
-
+# ---------------- RUN BACKTEST ----------------
 if run_backtest_button:
     raw = load_data(symbol, period)
-
     if raw.empty:
         st.error("No market data returned. Check ticker/history and try again.")
     else:
         data = add_indicators(raw)
-
         params = dict(
             initial=initial,
             risk_pct=risk_pct,
@@ -528,28 +542,19 @@ if run_backtest_button:
             strategy=strategy,
             filters=filters
         )
-
         stats, trades, curve = backtest(data, **params)
-
         st.session_state["audit_result"] = {
-            "data": data,
-            "params": params,
-            "stats": stats,
-            "trades": trades,
-            "curve": curve
+            "data": data, "params": params, "stats": stats,
+            "trades": trades, "curve": curve
         }
         st.session_state.pop("wf_result", None)
 
 
-# ---------------------------------------------------------
-# DISPLAY BACKTEST RESULTS PERSISTENTLY
-# ---------------------------------------------------------
-
+# ---------------- DISPLAY RESULTS ----------------
 if "audit_result" not in st.session_state:
     st.info("Set parameters in the sidebar, then click Run backtest.")
 else:
     result = st.session_state["audit_result"]
-
     stats = result["stats"]
     trades = result["trades"]
     curve = result["curve"]
@@ -558,48 +563,31 @@ else:
 
     st.subheader("Performance")
     cols = st.columns(4)
-
     for col, key in zip(
-        cols,
-        ["Final balance", "Return (%)", "Max drawdown (%)", "Profit factor"]
+        cols, ["Final balance", "Return (%)", "Max drawdown (%)", "Profit factor"]
     ):
         col.metric(key, f"{stats.get(key, 0):.2f}")
-
     st.dataframe(pd.DataFrame([stats]), use_container_width=True)
 
     st.subheader("Equity curve")
     if not curve.empty:
         st.line_chart(curve.set_index("Date")["Equity"])
 
-    st.subheader("Closed trades")
+    st.subheader("Closed trades — with entry diagnostics")
     st.dataframe(trades, use_container_width=True)
-
     st.download_button(
         "Download trades CSV",
         trades.to_csv(index=False),
-        "trades.csv",
+        "trades_with_entry_diagnostics.csv",
         "text/csv",
         key="download_trades"
     )
 
-    # -----------------------------------------------------
-    # WALK-FORWARD VALIDATION — INDEPENDENT OF BACKTEST BUTTON
-    # -----------------------------------------------------
-
     st.subheader("Walk-forward validation")
-
     folds = st.slider(
-        "Validation folds",
-        min_value=3,
-        max_value=8,
-        value=5,
-        key="wf_folds"
+        "Validation folds", min_value=3, max_value=8, value=5, key="wf_folds"
     )
-
-    run_wf_button = st.button(
-        "Run walk-forward",
-        key="run_walk_forward"
-    )
+    run_wf_button = st.button("Run walk-forward", key="run_walk_forward")
 
     if run_wf_button:
         with st.spinner("Running walk-forward validation..."):
@@ -608,10 +596,8 @@ else:
 
     if "wf_result" in st.session_state:
         wf = st.session_state["wf_result"]
-
         st.markdown("### Walk-forward results")
         st.dataframe(wf, use_container_width=True)
-
         st.download_button(
             "Download walk-forward CSV",
             wf.to_csv(index=False),
