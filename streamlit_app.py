@@ -1,4 +1,4 @@
-# BTC AI Trading Assistant V16 — Risk Management Audit Edition
+# BTC AI Trading Assistant V16 — Risk Management Audit Edition (Corrected)
 # Educational backtesting app. Daily candles cannot enforce intraday risk limits.
 
 import streamlit as st
@@ -175,7 +175,8 @@ def backtest(
     loss_streak_limit=3,
     cooldown_days=3,
     strategy="V16 Indicator Switchboard",
-    filters=None
+    filters=None,
+    trade_start_date=None
 ):
     filters = filters or {}
     d = data.dropna(subset=["EMA20", "EMA50", "ATR"]).copy()
@@ -208,19 +209,42 @@ def backtest(
     def mark_equity(price):
         return cash + qty * price
 
+    def close_position(exit_price, date, reason):
+        nonlocal cash, qty, entry, stop, target, entry_date, loss_streak
+        cash += qty * exit_price * (1 - fee)
+        pnl = (
+            (exit_price - entry) * qty
+            - (entry * qty * fee)
+            - (exit_price * qty * fee)
+        )
+        trades.append({
+            "Entry Date": entry_date,
+            "Exit Date": date,
+            "Entry": entry,
+            "Exit": exit_price,
+            "Quantity": qty,
+            "PnL": pnl,
+            "Return %": 100 * pnl / max(entry * qty, 1e-12),
+            "Reason": reason
+        })
+        loss_streak = loss_streak + 1 if pnl < 0 else 0
+        qty = 0.0
+        entry = stop = target = 0.0
+        entry_date = None
+
     for i in range(1, len(d)):
         row = d.iloc[i]
         prev = d.iloc[i - 1]
         date = d.index[i]
         day = pd.Timestamp(date).normalize()
 
+        # Mark the daily opening equity from the previous candle close.
         if current_day != day:
             current_day = day
             day_start_equity = mark_equity(float(prev["Close"]))
             daily_locked = False
 
-        # Exit logic: gap-aware. If both stop and target are touched,
-        # conservative priority is assigned to the stop.
+        # Exit logic: gap-aware; stop has conservative priority if both hit.
         if qty > 0:
             o = float(row["Open"])
             h = float(row["High"])
@@ -238,27 +262,7 @@ def backtest(
                 exit_price, reason = target, "Target"
 
             if exit_price is not None:
-                cash += qty * exit_price * (1 - fee)
-                pnl = (
-                    (exit_price - entry) * qty
-                    - (entry * qty * fee)
-                    - (exit_price * qty * fee)
-                )
-                trades.append({
-                    "Entry Date": entry_date,
-                    "Exit Date": date,
-                    "Entry": entry,
-                    "Exit": exit_price,
-                    "Quantity": qty,
-                    "PnL": pnl,
-                    "Return %": 100 * pnl / max(entry * qty, 1e-12),
-                    "Reason": reason
-                })
-
-                loss_streak = loss_streak + 1 if pnl < 0 else 0
-                qty = 0.0
-                entry = stop = target = 0.0
-                entry_date = None
+                close_position(exit_price, date, reason)
 
         equity = mark_equity(float(row["Close"]))
         peak_equity = max(peak_equity, equity)
@@ -268,58 +272,26 @@ def backtest(
             if day_start_equity else 0
         )
 
-        # Daily close-based shutdown. Daily candles cannot enforce intraday limits.
-        if qty > 0 and not daily_locked and daily_pct <= -abs(daily_loss_pct):
-            px = float(row["Close"])
-            cash += qty * px * (1 - fee)
-            pnl = (px - entry) * qty - entry * qty * fee - px * qty * fee
-            trades.append({
-                "Entry Date": entry_date,
-                "Exit Date": date,
-                "Entry": entry,
-                "Exit": px,
-                "Quantity": qty,
-                "PnL": pnl,
-                "Return %": 100 * pnl / max(entry * qty, 1e-12),
-                "Reason": "Daily loss shutdown"
-            })
-
-            qty = 0.0
-            entry = stop = target = 0.0
-            entry_date = None
+        # Daily shutdown applies to account equity whether a position is open or flat.
+        if not daily_locked and daily_pct <= -abs(daily_loss_pct):
+            if qty > 0:
+                close_position(float(row["Close"]), date, "Daily loss shutdown")
+                equity = cash
+                daily_pct = (
+                    100 * (equity / day_start_equity - 1)
+                    if day_start_equity else 0
+                )
             daily_locked = True
             daily_shutdowns += 1
-            loss_streak = loss_streak + 1 if pnl < 0 else 0
-            equity = cash
-            daily_pct = (
-                100 * (equity / day_start_equity - 1)
-                if day_start_equity else 0
-            )
 
-        if qty > 0 and dd_pct <= -abs(max_dd_pct):
-            px = float(row["Close"])
-            cash += qty * px * (1 - fee)
-            pnl = (px - entry) * qty - entry * qty * fee - px * qty * fee
-            trades.append({
-                "Entry Date": entry_date,
-                "Exit Date": date,
-                "Entry": entry,
-                "Exit": px,
-                "Quantity": qty,
-                "PnL": pnl,
-                "Return %": 100 * pnl / max(entry * qty, 1e-12),
-                "Reason": "Drawdown shutdown"
-            })
-
-            qty = 0.0
-            entry = stop = target = 0.0
-            entry_date = None
+        # Max drawdown shutdown applies to total equity even when flat.
+        if not dd_locked and dd_pct <= -abs(max_dd_pct):
+            if qty > 0:
+                close_position(float(row["Close"]), date, "Drawdown shutdown")
+                equity = cash
             dd_locked = True
             dd_shutdowns += 1
-            loss_streak = loss_streak + 1 if pnl < 0 else 0
-            equity = cash
 
-        # Loss-streak cooldown.
         if (
             loss_streak >= max(1, int(loss_streak_limit))
             and (cooldown_until is None or day >= cooldown_until)
@@ -328,10 +300,15 @@ def backtest(
             cooldown_triggers += 1
             loss_streak = 0
 
-        signal = build_signal(row, strategy, filters)
         cooldown_active = cooldown_until is not None and day < cooldown_until
+        trading_allowed = (
+            (trade_start_date is None or pd.Timestamp(date) >= pd.Timestamp(trade_start_date))
+            and not daily_locked
+            and not dd_locked
+        )
+        signal = build_signal(row, strategy, filters)
 
-        if signal and qty == 0 and not daily_locked and not dd_locked:
+        if signal and qty == 0 and trading_allowed:
             if cooldown_active:
                 cooldown_blocked += 1
             else:
@@ -342,6 +319,7 @@ def backtest(
                 target = entry + stop_distance * target_r
 
                 risk_cash = max(0.0, cash) * risk_pct / 100
+                # Include estimated entry and stop exit fees in unit risk.
                 per_unit_risk = stop_distance + entry * fee + stop * fee
                 qty = min(
                     risk_cash / max(per_unit_risk, 1e-12),
@@ -352,28 +330,13 @@ def backtest(
                     cash -= qty * entry * (1 + fee)
                     entry_date = date
 
-        curve.append({
-            "Date": date,
-            "Equity": mark_equity(float(row["Close"]))
-        })
+        curve.append({"Date": date, "Equity": mark_equity(float(row["Close"]))})
 
-    # Liquidate open position at the last close.
+    # Liquidate any remaining position at the final close.
     if qty > 0:
         final_date = d.index[-1]
         px = float(d.iloc[-1]["Close"])
-        cash += qty * px * (1 - fee)
-        pnl = (px - entry) * qty - entry * qty * fee - px * qty * fee
-        trades.append({
-            "Entry Date": entry_date,
-            "Exit Date": final_date,
-            "Entry": entry,
-            "Exit": px,
-            "Quantity": qty,
-            "PnL": pnl,
-            "Return %": 100 * pnl / max(entry * qty, 1e-12),
-            "Reason": "End of test"
-        })
-        qty = 0.0
+        close_position(px, final_date, "End of test")
         if curve:
             curve[-1]["Equity"] = cash
 
@@ -383,25 +346,40 @@ def backtest(
     if c.empty:
         return {}, t, c
 
+    # For validation folds, only measure the equity curve from trade_start_date.
+    if trade_start_date is not None:
+        start_ts = pd.Timestamp(trade_start_date)
+        c = c[c["Date"] >= start_ts].copy()
+        if c.empty:
+            return {}, t, c
+
     eq = c["Equity"]
     peak = eq.cummax()
     maxdd = float((eq / peak - 1).min() * 100)
 
     wins = int((t["PnL"] > 0).sum()) if not t.empty else 0
     losses = int((t["PnL"] <= 0).sum()) if not t.empty else 0
-    gross_profit = (
-        float(t.loc[t["PnL"] > 0, "PnL"].sum()) if not t.empty else 0
-    )
-    gross_loss = (
-        abs(float(t.loc[t["PnL"] < 0, "PnL"].sum())) if not t.empty else 0
-    )
+    gross_profit = float(t.loc[t["PnL"] > 0, "PnL"].sum()) if not t.empty else 0
+    gross_loss = abs(float(t.loc[t["PnL"] < 0, "PnL"].sum())) if not t.empty else 0
 
+    # For fold metrics, count only trades that exited on/after validation start.
+    if trade_start_date is not None and not t.empty:
+        t_metrics = t[pd.to_datetime(t["Exit Date"]) >= pd.Timestamp(trade_start_date)]
+    else:
+        t_metrics = t
+
+    wins = int((t_metrics["PnL"] > 0).sum()) if not t_metrics.empty else 0
+    losses = int((t_metrics["PnL"] <= 0).sum()) if not t_metrics.empty else 0
+    gross_profit = float(t_metrics.loc[t_metrics["PnL"] > 0, "PnL"].sum()) if not t_metrics.empty else 0
+    gross_loss = abs(float(t_metrics.loc[t_metrics["PnL"] < 0, "PnL"].sum())) if not t_metrics.empty else 0
+
+    final_balance = float(eq.iloc[-1])
     stats = {
-        "Final balance": cash,
-        "Net P/L": cash - initial,
-        "Return (%)": 100 * (cash / initial - 1),
-        "Closed trades": len(t),
-        "Win rate (%)": 100 * wins / max(len(t), 1),
+        "Final balance": final_balance,
+        "Net P/L": final_balance - initial,
+        "Return (%)": 100 * (final_balance / initial - 1),
+        "Closed trades": len(t_metrics),
+        "Win rate (%)": 100 * wins / max(len(t_metrics), 1),
         "Max drawdown (%)": maxdd,
         "Profit factor": gross_profit / max(gross_loss, 1e-12),
         "Wins": wins,
@@ -411,15 +389,15 @@ def backtest(
         "Cooldown triggers": cooldown_triggers,
         "Cooldown blocked signals": cooldown_blocked
     }
-
-    return stats, t, c
+    return stats, t_metrics, c
 
 
 def walk_forward(data, folds=5, **kwargs):
     """
-    Sequential validation windows, using prior candles only for indicator
-    warm-up. Trading and performance measurement begin at each validation
-    window's start, so warm-up candles are not included in fold returns.
+    Sequential folds with a historical indicator warm-up.
+    Indicators are calculated once causally over the full chronological series.
+    Each fold uses prior rows to warm the backtest state, but trading and
+    reported performance start at the validation-window boundary.
     """
     rows = []
     n = len(data)
@@ -439,22 +417,22 @@ def walk_forward(data, folds=5, **kwargs):
     for k in range(folds):
         start = warm + k * size
         end = n if k == folds - 1 else start + size
-
         if end - start < 10:
             continue
 
-        # Include preceding data to preserve indicator continuity.
-        # Backtest only the validation rows by slicing at start after
-        # indicators have already been calculated.
-        validation_data = data.iloc[start:end].copy()
+        validation_start = data.index[start]
+        # Include prior candles for indicator continuity; suppress entries
+        # until validation_start and report only validation-period trades.
+        fold_data = data.iloc[:end].copy()
+        fold_initial = kwargs.get("initial", 100.0)
+        fold_kwargs = dict(kwargs)
+        fold_kwargs["trade_start_date"] = validation_start
 
-        stats, _, _ = backtest(validation_data, **kwargs)
+        stats, _, _ = backtest(fold_data, **fold_kwargs)
 
         rows.append({
             "Fold": k + 1,
-            "Validation period":
-                f"{validation_data.index[0].date()} to "
-                f"{validation_data.index[-1].date()}",
+            "Validation period": f"{data.index[start].date()} to {data.index[end - 1].date()}",
             "Validation return (%)": stats.get("Return (%)", np.nan),
             "Validation max DD (%)": stats.get("Max drawdown (%)", np.nan),
             "Validation profit factor": stats.get("Profit factor", np.nan),
@@ -463,8 +441,7 @@ def walk_forward(data, folds=5, **kwargs):
             "Daily loss shutdowns": stats.get("Daily loss shutdowns", 0),
             "Drawdown shutdowns": stats.get("Drawdown shutdowns", 0),
             "Cooldown triggers": stats.get("Cooldown triggers", 0),
-            "Cooldown blocked signals":
-                stats.get("Cooldown blocked signals", 0)
+            "Cooldown blocked signals": stats.get("Cooldown blocked signals", 0)
         })
 
     return pd.DataFrame(rows)
@@ -483,19 +460,19 @@ with st.sidebar:
     initial = st.number_input(
         "Initial balance ($)", min_value=10.0, value=100.0, step=10.0
     )
-    risk_pct = st.slider("Risk per trade (%)", 0.1, 3.0, 1.0, 0.1)
+    risk_pct = st.slider("Risk per trade (%)", 0.1, 3.0, 0.5, 0.1)
     fee_pct = st.number_input(
         "Fee per side (%)", min_value=0.0, value=0.1, step=0.01
     )
     stop_atr = st.slider("Stop ATR multiplier", 0.5, 5.0, 2.0, 0.1)
     target_r = st.slider("Target reward:risk", 0.5, 5.0, 2.0, 0.1)
     daily_loss_pct = st.slider(
-        "Daily loss shutdown (%)", 0.5, 10.0, 3.0, 0.5
+        "Daily loss shutdown (%)", 0.5, 10.0, 2.0, 0.5
     )
     max_dd_pct = st.slider(
-        "Max drawdown shutdown (%)", 2.0, 40.0, 15.0, 1.0
+        "Max drawdown shutdown (%)", 2.0, 40.0, 10.0, 1.0
     )
-    loss_streak_limit = st.slider("Loss streak before cooldown", 1, 10, 3)
+    loss_streak_limit = st.slider("Loss streak before cooldown", 1, 10, 2)
     cooldown_days = st.slider("Cooldown days", 1, 14, 3)
 
     strategy = st.selectbox(
@@ -561,8 +538,6 @@ if run_backtest_button:
             "trades": trades,
             "curve": curve
         }
-
-        # Remove prior walk-forward results when parameters/data are rerun.
         st.session_state.pop("wf_result", None)
 
 
